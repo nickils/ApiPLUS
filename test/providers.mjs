@@ -1010,6 +1010,52 @@ const CASES = [
     expect: 'keep',
     should: 'an upstream 500 is the service failing, not the key, so nothing is retired.',
   },
+
+  // ------------------------------------------- DSH-normalised failure codes
+  // DSH 0.3 normalises provider errors to semantic codes and often drops the
+  // HTTP status. These rows are the shape the plugin really receives.
+  {
+    provider: 'openai',
+    label: 'DSH QUOTA code with plain wording (429)',
+    failure: { code: 'QUOTA', status: 429, message: 'You have exceeded your quota' },
+    expect: 'limit',
+    should: 'the QUOTA code names a quota window, so the next key must take over and the request be replayed.',
+  },
+  {
+    provider: 'openai',
+    label: 'DSH QUOTA code without a status',
+    failure: { code: 'QUOTA', message: 'usage limit exceeded' },
+    expect: 'limit',
+    should: 'the semantic code alone names a quota window, so rotation must not depend on an HTTP status.',
+  },
+  {
+    provider: 'anthropic',
+    label: 'DSH RATE_LIMIT code with plain wording (429)',
+    failure: { code: 'RATE_LIMIT', status: 429, message: 'Request limit reached' },
+    expect: 'limit',
+    should: 'the RATE_LIMIT code names a quota window, so the next key must take over.',
+  },
+  {
+    provider: 'openai',
+    label: 'DSH ACCOUNT_QUOTA code',
+    failure: { code: 'ACCOUNT_QUOTA', status: 429, message: 'You have exceeded your quota' },
+    expect: 'money',
+    should: 'the account allowance is spent, so rotation must pause after the first switch.',
+  },
+  {
+    provider: 'openai',
+    label: 'DSH TRANSPORT code without a status',
+    failure: { code: 'TRANSPORT', message: 'fetch failed: ECONNREFUSED' },
+    expect: 'keep',
+    should: 'the runtime failed before any provider answered, so the key keeps serving.',
+  },
+  {
+    provider: 'anthropic',
+    label: 'DSH TIMEOUT code without a status',
+    failure: { code: 'TIMEOUT', message: 'pi-ai stream idle timeout after 120000ms' },
+    expect: 'keep',
+    should: 'an idle timeout is not a verdict on the secret, so the key keeps serving.',
+  },
 ]
 
 /**

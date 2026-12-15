@@ -1,7 +1,6 @@
 {
   "name": "dsh-apiplus",
-  "version": "0.5.0",
-  "manifestVersion": 1,
+  "version": "0.5.1",
   "type": "module",
   "icon": "./icon.svg",
   "description": "Multiple API keys per provider in DeepSeek Harness, with automatic failover, quota-window recovery and the key list inside the provider card.",
@@ -48,9 +47,10 @@
     "docs/*.png"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.3.0-rc.2"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
@@ -59,7 +59,8 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings-models",
-        "@deepseek-ai/dsh-client-ui-primitives"
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-locale"
       ]
     }
   }

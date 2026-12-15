@@ -10,8 +10,10 @@ key whose quota window reopens is re-admitted on its own.
 dsh plugin --profile web add dsh-apiplus
 ```
 
-For the desktop profile use `--profile desktop`. Then open **Settings > Models**, press **Edit** on a
-provider, and the extra keys appear under its *API key?* field.
+For the desktop profile use the app's **Plugins** page, or its Desktop-installed `dsh` command with
+`--profile desktop` (the npm-installed CLI rejects plugin operations on the reserved `desktop`
+profile). Then open **Settings > Models**, press **Edit** on a provider, and the extra keys appear
+under its *API key?* field.
 
 To install from source instead:
 
@@ -39,19 +41,19 @@ dsh plugin --profile web add github:nickils/ApiPLUS
 3. A **quota wall rotates** - per minute, per day, per model, or `Resource has been exhausted`. These
    are counted per key (per project), so another key usually has room right now; that is what the pool
    is for. Validation errors (a request that is too large, an unsupported option, a region or content
-   policy) never cost a key, and a spent **account balance** never rotates, because every key of that
-   account shares it.
+   policy) never cost a key, and a spent **account balance** switches once and then pauses rotation,
+   because every key of that account shares it.
 
 4. Set-aside keys are marked in the card: **no funds** when the account behind them is out of money,
    **limit reached** when a quota window is used up, and **exhausted** when the secret itself is dead.
    A spent balance is shared by every key of that account, so it also pauses rotation for **10
    minutes** instead of burning the rest of the list on the same refusal.
 
-5. Once an hour, and whenever you press **Refresh now**, each set-aside key gets one tiny request per
-   candidate model (at most three models), and the answer is read for what it proves about the
-   *credential* - not about the model. A call that is served, a 400 that is not about the credential
-   ("that thinking level is unsupported for this model"), or an unknown model proves the key is
-   accepted, so the key becomes active again.
+5. Once an hour, a set-aside key is retried with one tiny request per candidate model (at most three
+   models), stopping as soon as a key recovers; **Refresh now** runs the same check on every key.
+   The answer is read for what it proves about the *credential* - not about the model. A call that is
+   served, a 400 that is not about the credential ("that thinking level is unsupported for this
+   model"), or an unknown model proves the key is accepted, so the key becomes active again.
 
    A **quota wall proves the credential but not the model**: the key is accepted, that model is out of
    quota, so the key stays set aside as **limit reached** and keeps its place. Only a credential
@@ -67,10 +69,11 @@ dsh plugin --profile web add github:nickils/ApiPLUS
    probed all day.
 
    **Refresh now** is always pressable and tests *every* key, not only the set-aside ones, so it
-   doubles as "are these keys still good?" on a healthy pool. A key it finds dead is retired, a key it
-   finds accepted is made active, and the outcome is reported under the button together with the first
-   model tried (`PROBE_MODEL_TRIES`). The one silent case is a full recovery, where the recovered key
-   simply becomes the provider's own key and its row disappears.
+   doubles as "are these keys still good?" on a healthy pool. A key it finds dead is retired, the
+   first key it finds accepted is made active after the whole pool has been checked, and the outcome
+   is reported under the button together with the first model tried (`PROBE_MODEL_TRIES`). The one
+   silent case is a full recovery, where the recovered key simply becomes the provider's own key and
+   its row disappears.
 
 6. Removing a key forgets its reference and deletes the stored secret, with two deliberate exceptions:
    the key that lives in the provider's *API key?* field is never deleted, and removing the last
@@ -107,12 +110,13 @@ the switch just wrote.
 - Key values live in the Harness credential store. The plugin's own state file holds no secret: it
   keeps credential reference names, per-key states and timestamps, the active and field references,
   the per-key sweep counters, the last probe record (mode, model id, counts, reason), the
-  account-wide `sharedBlock` timestamp, and the last error, which can name a credential reference and
-  the provider's message.
+  account-wide `sharedBlock` timestamp, and the last error flag (the exhausted-pool marker, or a
+  credential reference plus an error code when a key could not be written).
 - No key is ever written to the plugin log; the UI shows the credential service's own masked preview,
   falling back to a mask of its own (all bullets for values of eight characters or fewer).
-- Supplied keys are validated before storage: printable ASCII without spaces, at most 4096
-  characters, at most 20 keys per provider.
+- Supplied keys are validated before storage the way the Models card validates them: printable ASCII
+  without spaces, no quoted paste or `NAME=value` line, at most 4096 characters, at most 20 keys per
+  provider.
 - The small JSON route the UI calls is same-origin only: loopback `Host` required (which also defeats
   DNS rebinding), a browser `Origin` must name the same loopback authority or the Desktop shell's own
   scheme, mutating requests must be `application/json`, bodies are capped at 16 KiB, and no CORS
@@ -139,7 +143,7 @@ telemetry endpoint, and no API key of its own.
 | `locale/en.json`, `locale/ru.json` | Display metadata (title and description) |
 | `icon.svg` | Plugin icon |
 | `test/harness.mjs` | Behaviour suite: drives the real host module and reads the card's payload |
-| `test/providers.mjs` | Cross-provider failure corpus (54 cases over 14 providers) |
+| `test/providers.mjs` | Cross-provider failure corpus (60 cases over 14 providers) |
 | `test/debug.mjs` | Manual probe against a live provider profile |
 
 Both suites run on plain Node with no dependencies: `node test/harness.mjs` and
@@ -155,9 +159,12 @@ anywhere.
 - Requests that start together may still share a key: the second is assigned another one only as long
   as a key is ready to take, and two requests starting in the same millisecond can read the same
   reference before either switch lands.
+- While a probe tests one key it briefly writes it into the provider's own credential field. A
+  request that resolves the credential in that window can fail once on the tested key; it is then
+  replayed on the active key. Background sweeps only visit exhausted keys.
 - The card is keyed to the `llm-pi-ai` adapter, which serves Custom (OpenAI-compatible) providers. A
   provider served by another adapter is not managed by this plugin.
-- Requires DSH `^0.3.0-rc.1` (0.3.0 release candidates).
+- Requires DSH `^0.3.0-rc.2`; tested on DSH 0.3.0-rc.2.
 
 ## Contributing
 

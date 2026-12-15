@@ -104,6 +104,9 @@ function oneSetAside(ref = 'APIPLUS_GOOGLE_K1', retiredFor = 'limit') {
  */
 function makeContext(initial, pool, options = {}) {
   const values = new Map(Object.entries(initial))
+  // The credential reference each route's provider profile names. One provider
+  // keeps the historical GOOGLE_API_KEY; multi-route cases supply their own map.
+  const fields = options.fields ?? { google: FIELD }
   /** Current field value -> the reference it came from, so a stand-in can answer per key. */
   const origin = new Map()
   /** The provider answer for the call in progress, so a replay meets the same provider. */
@@ -122,7 +125,11 @@ function makeContext(initial, pool, options = {}) {
     async unset(ref) { values.delete(ref) },
   }
   const llm = {
-    listConfigurableProviders: () => [{ provider: 'google', settingsNs: 'providers', settingsPath: ['google'] }],
+    listConfigurableProviders: () => Object.keys(fields).map((provider) => ({
+      provider,
+      settingsNs: 'providers',
+      settingsPath: [provider],
+    })),
     // A route with no catalog cannot be probed at all; a scenario may say so.
     listModels: async () => {
       const models = typeof options.listModels === 'function' ? await options.listModels() : options.listModels
@@ -145,7 +152,12 @@ function makeContext(initial, pool, options = {}) {
       return listeners[0] === undefined ? next() : listeners[0](request, next)
     },
   }
-  const settings = { describe: () => [{ ns: 'providers', value: { google: { apiKeyEnv: FIELD } } }] }
+  const settings = {
+    describe: () => [{
+      ns: 'providers',
+      value: Object.fromEntries(Object.entries(fields).map(([provider, ref]) => [provider, { apiKeyEnv: ref }])),
+    }],
+  }
   const listeners = []
   const routes = new Map()
   const ctx = {
@@ -165,21 +177,26 @@ function makeContext(initial, pool, options = {}) {
   return { ctx, values, origin, listeners, routes, answerBox }
 }
 
-async function boot(name, initial, pool, options) {
+async function boot(name, initial, pool, options = {}, stateProviders = undefined) {
   const dir = mkdtempSync(join(tmpdir(), `apiplus-${name}-`))
   process.env.DSH_PROFILE_DIR = dir
   mkdirSync(join(dir, 'api-plus'), { recursive: true })
-  writeFileSync(join(dir, 'api-plus', 'state.json'), JSON.stringify({ version: 1, providers: { google: pool } }, null, 2))
+  const providers = stateProviders ?? { google: pool }
+  writeFileSync(join(dir, 'api-plus', 'state.json'), JSON.stringify({ version: 1, providers }, null, 2))
   const env = makeContext(initial, pool, options)
   const { apply } = await import(`${new URL('../index.js', import.meta.url).href}?${name}`)
   apply(env.ctx)
-  const stored = () => JSON.parse(readFileSync(join(dir, 'api-plus', 'state.json'), 'utf8')).providers.google
+  const stored = (route = 'google') => JSON.parse(readFileSync(join(dir, 'api-plus', 'state.json'), 'utf8')).providers[route]
   /** Read the payload exactly as the settings card does. */
-  const view = async () => {
+  const view = async (route = 'google') => {
     const handler = env.routes.get('/api-plus/state')
     let body = ''
     const response = { writeHead() {}, end(chunk) { body = String(chunk) } }
-    await handler({ headers: { host: '127.0.0.1:65131' }, method: 'GET', url: '/api-plus/state?route=google' }, response)
+    await handler({
+      headers: { host: '127.0.0.1:65131' },
+      method: 'GET',
+      url: `/api-plus/state?route=${encodeURIComponent(route)}`,
+    }, response)
     return JSON.parse(body)
   }
   /** Press one of the card's buttons through the captured mutating route. */
@@ -200,7 +217,30 @@ async function boot(name, initial, pool, options) {
       return { raw: text }
     }
   }
-  return { ...env, stored, view, post }
+  /** One raw route call, capturing the status and headers the handlers choose. */
+  const http = async ({ path = '/api-plus/keys', method = 'POST', headers = {}, body } = {}) => {
+    const handler = env.routes.get(path.split('?')[0])
+    let status
+    let responseHeaders = {}
+    let text = ''
+    const response = {
+      writeHead(code, chosen) { status = code; responseHeaders = chosen ?? {} },
+      end(chunk) { text = chunk === undefined ? '' : String(chunk) },
+    }
+    const request = {
+      headers: { host: '127.0.0.1:65131', ...headers },
+      method,
+      url: path,
+      async *[Symbol.asyncIterator]() {
+        if (body !== undefined) yield Buffer.isBuffer(body) ? body : Buffer.from(String(body))
+      },
+    }
+    await handler(request, response)
+    let json
+    try { json = JSON.parse(text) } catch { json = undefined }
+    return { status, headers: responseHeaders, text, json }
+  }
+  return { ...env, stored, view, post, http }
 }
 
 /**
@@ -615,6 +655,345 @@ const twoKeys = {
   check('a second agent on the same provider is given another key', seen[1] === k2, JSON.stringify(seen))
   check('the reference holds the second request key while it runs', during === k2, during)
   check('the pool shows the key that is being used', env.stored().keys.find((key) => key.state === 'active')?.ref === 'APIPLUS_GOOGLE_K2', JSON.stringify(env.stored().keys))
+}
+
+// 18. Refresh now adopts a spare key: the key that lived in the provider field
+// must be copied to a private reference before that field is overwritten.
+{
+  const k1 = 'AIza-field-key'
+  const k2 = 'AIza-extra-key'
+  const env = await boot('probe-detach', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k2 }, {
+    keys: [
+      { ref: FIELD, state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'ready', addedAt: 2 },
+    ],
+    hasFieldKey: true,
+    fieldKeyRef: FIELD,
+  }, {
+    listModels: [{ id: 'gemini-a' }],
+    stream: (_request, values) => (values.get(FIELD) === k1 ? refusedWith(429, RATE) : acceptedProbe()),
+  })
+  const payload = await env.post({ action: 'refresh', route: 'google' })
+  const pool = env.stored()
+  const first = pool.keys[0]
+  check('probe adoption preserves the field key under a private reference',
+    first.ref !== FIELD && env.values.get(first.ref) === k1, JSON.stringify({ ref: first.ref, value: env.values.get(first.ref) }))
+  check('probe adoption makes the served key active in the field',
+    env.values.get(FIELD) === k2 && pool.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.state === 'active',
+    JSON.stringify(pool.keys))
+  check('probe recovery still reports the recovered key',
+    payload.lastProbe?.reason === 'recovered' && payload.lastProbe?.recovered === 1, JSON.stringify(payload.lastProbe))
+}
+
+// 19. A request already in flight keeps failover after a newer request moved
+// the active pointer to another key.
+{
+  const k1 = 'AIza-inflight-first'
+  const k2 = 'AIza-inflight-second'
+  let releaseFirst
+  const gate = new Promise((resolve) => { releaseFirst = resolve })
+  const seen = []
+  const stream = async function* (_request, values) {
+    const start = values.get(FIELD)
+    seen.push(start)
+    if (start === k1) {
+      await gate
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'HTTP_401', status: 401, message: KEYDEAD_401 } } }
+      return
+    }
+    yield { type: 'text-delta', text: 'ok' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const env = await boot('inflight-failover', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k1, APIPLUS_GOOGLE_K2: k2 }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'ready', addedAt: 2 },
+    ],
+    hasFieldKey: false,
+    fieldKeyRef: 'APIPLUS_GOOGLE_K1',
+  }, { stream })
+  const llm = env.ctx.get('llm')
+  const firstChunks = []
+  const firstRun = (async () => {
+    for await (const chunk of llm.stream({ provider: 'google', model: 'gemini-test' })) firstChunks.push(chunk)
+  })()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  for await (const chunk of llm.stream({ provider: 'google', model: 'gemini-test' })) void chunk
+  releaseFirst()
+  await firstRun
+  const finish = firstChunks.find((chunk) => chunk.type === 'finish')
+  const pool = env.stored()
+  check('an in-flight request retries after a newer request moved the active key',
+    finish?.reason?.kind === 'stop' && firstChunks.some((chunk) => chunk.type === 'text-delta'),
+    JSON.stringify(firstChunks))
+  check('the failed request retires the key it actually used',
+    pool.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.state === 'exhausted'
+      && pool.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.retiredFor === 'key',
+    JSON.stringify(pool.keys))
+  check('the replay used the active key the other request moved to',
+    seen.join(',') === [k1, k2, k2].join(','), JSON.stringify(seen))
+}
+
+// 20. A one-key pool can make progress: its only refused key is set aside, and
+// a manual probe can bring it back.
+{
+  const k1 = 'AIza-alone'
+  const env = await boot('single-retire', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k1 }, {
+    keys: [{ ref: 'APIPLUS_GOOGLE_K1', state: 'active', addedAt: 1 }],
+    hasFieldKey: false,
+    fieldKeyRef: 'APIPLUS_GOOGLE_K1',
+  }, {
+    stream: (request) => (request.maxTokens === 1 ? acceptedProbe() : refusedWith(429, RATE)),
+  })
+  for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) void chunk
+  const stored = env.stored()
+  check('a refused only key is set aside as a limit',
+    stored.keys[0]?.state === 'exhausted' && stored.keys[0]?.retiredFor === 'limit', JSON.stringify(stored.keys))
+  check('a refused only key records the exhausted pool',
+    stored.lastError === 'every key is exhausted', stored.lastError)
+  const payload = await env.post({ action: 'refresh', route: 'google' })
+  check('a manual probe can restore the only key',
+    payload.lastProbe?.reason === 'recovered' && payload.keys[0]?.state === 'active' && payload.error === null,
+    JSON.stringify({ probe: payload.lastProbe, keys: payload.keys, error: payload.error }))
+}
+
+// 21. A transport or runtime failure in a probe is not a provider answer, so it
+// must not reactivate a set-aside key.
+{
+  const env = await boot('probe-timeout', { [FIELD]: 'AIza-stale-field', APIPLUS_GOOGLE_K1: 'AIza-set-aside' }, oneSetAside(), {
+    listModels: [{ id: 'gemini-a' }],
+    stream: () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'pi-ai stream idle timeout after 120000ms' } } }
+    })(),
+  })
+  const payload = await env.post({ action: 'refresh', route: 'google' })
+  check('a transport failure is not taken as proof the credential works',
+    payload.lastProbe?.reason === 'refused' && payload.lastProbe?.refusal === 'error', JSON.stringify(payload.lastProbe))
+  check('a transport failure leaves the key set aside',
+    payload.keys.length === 1 && payload.keys[0].state === 'exhausted' && payload.keys[0].reason === 'limit',
+    JSON.stringify(payload.keys))
+}
+
+// 22. DSH normalises quota failures to semantic codes; those codes must rotate
+// even when the provider message uses wording the regexes do not know.
+{
+  const k1 = 'sk-quota-first'
+  const k2 = 'sk-quota-second'
+  const seen = []
+  const stream = async function* (_request, values) {
+    const start = values.get(FIELD)
+    seen.push(start)
+    if (start === k1) {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', status: 429, message: 'You have exceeded your quota' } } }
+      return
+    }
+    yield { type: 'text-delta', text: 'ok' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const env = await boot('semantic-quota', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k2 }, twoKeys, { stream })
+  const chunks = []
+  for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) chunks.push(chunk)
+  const stored = env.stored()
+  check('a DSH QUOTA failure with plain wording rotates to the next key',
+    stored.keys[0]?.state === 'exhausted' && stored.keys[0]?.retiredFor === 'limit' && stored.keys[1]?.state === 'active',
+    JSON.stringify(stored.keys))
+  check('the replay after a semantic quota failure answers',
+    chunks.some((chunk) => chunk.type === 'text-delta') && chunks.find((chunk) => chunk.type === 'finish')?.reason?.kind === 'stop',
+    JSON.stringify(chunks))
+  check('the semantic quota replay used both keys', seen.length === 2 && seen[0] === k1 && seen[1] === k2, JSON.stringify(seen))
+}
+
+// 23. A malformed stored key entry is dropped on load instead of breaking the
+// route's state and model calls.
+{
+  const env = await boot('bad-state', { [FIELD]: 'AIza-field', APIPLUS_GOOGLE_K1: 'AIza-live' }, {
+    keys: [
+      null,
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'ready', addedAt: 1 },
+      { ref: 'not a ref', state: 'active' },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'weird' },
+    ],
+    hasFieldKey: false,
+  })
+  const payload = await env.view()
+  check('malformed stored key entries are dropped on load',
+    payload.keys.length === 1 && payload.keys[0].ref === 'APIPLUS_GOOGLE_K1', JSON.stringify(payload.keys))
+  let threw
+  try {
+    for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) void chunk
+  } catch (error) {
+    threw = error
+  }
+  check('a route with malformed stored entries still serves model calls', threw === undefined, threw?.message)
+}
+
+// 24. A refused add must not leave the field's key adopted in the runtime pool,
+// and the JSON route must refuse values the card refuses.
+{
+  const env = await boot('add-refused', { [FIELD]: 'AIza-already-there' }, { keys: [], hasFieldKey: false })
+  const duplicate = await env.post({ action: 'add', route: 'google', key: 'AIza-already-there' })
+  const after = await env.view()
+  check('adding the field key again is refused as a duplicate', duplicate.error === 'that API key is already in the list', JSON.stringify(duplicate))
+  check('a refused duplicate add leaves no key in the runtime pool',
+    after.keys.length === 0 && env.stored().keys.length === 0, JSON.stringify(after.keys))
+  const nonString = await env.post({ action: 'add', route: 'google', key: true })
+  check('a non-string key is refused', nonString.error === 'the API key not a string', JSON.stringify(nonString))
+  const quoted = await env.post({ action: 'add', route: 'google', key: '"AIza-quoted"' })
+  check('a quoted paste is refused the way the card refuses it', quoted.error === 'the API key illegal characters', JSON.stringify(quoted))
+  const envLine = await env.post({ action: 'add', route: 'google', key: 'GOOGLE_API_KEY=AIza-line' })
+  check('a NAME=value paste is refused the way the card refuses it', envLine.error === 'the API key illegal characters', JSON.stringify(envLine))
+}
+
+// 25. Refresh now is a whole-pool check: every key is tested even when the
+// first one answers.
+{
+  const calls = []
+  const env = await boot('refresh-all', { [FIELD]: 'AIza-one', APIPLUS_GOOGLE_K1: 'AIza-two' }, twoKeys, {
+    listModels: [{ id: 'gemini-a' }],
+    stream: (request, values) => {
+      if (request.maxTokens === 1) calls.push(values.get(FIELD))
+      return acceptedProbe()
+    },
+  })
+  const payload = await env.post({ action: 'refresh', route: 'google' })
+  check('Refresh now checks every key of a healthy pool',
+    payload.lastProbe?.checked === 2 && calls.length === 2, JSON.stringify({ probe: payload.lastProbe, calls }))
+  check('the first usable key is adopted and the rest stay available',
+    payload.keys.filter((key) => key.state === 'active').length === 1
+      && payload.keys.some((key) => key.state === 'ready'),
+    JSON.stringify(payload.keys))
+}
+
+// 26. A live request that starts while a probe is testing a set-aside key runs
+// on that key, fails, and is replayed on the healthy active key.
+{
+  const k1 = 'AIza-race-live'
+  const k2 = 'AIza-race-dead'
+  let releaseProbe
+  const gate = new Promise((resolve) => { releaseProbe = resolve })
+  let signalProbe
+  const inProbe = new Promise((resolve) => { signalProbe = resolve })
+  let signalLive
+  const liveEntered = new Promise((resolve) => { signalLive = resolve })
+  const starts = []
+  const stream = (request, values) => {
+    const value = values.get(FIELD)
+    if (request.maxTokens === 1) {
+      if (value === k2) {
+        return (async function* () {
+          signalProbe()
+          await gate
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'HTTP_401', status: 401, message: KEYDEAD_401 } } }
+        })()
+      }
+      return refusedWith(429, RATE)
+    }
+    starts.push(value)
+    signalLive()
+    return value === k2 ? refusedWith(401, KEYDEAD_401) : acceptedProbe()
+  }
+  const env = await boot('probe-live-race', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k1, APIPLUS_GOOGLE_K2: k2 }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'exhausted', retiredFor: 'key', addedAt: 2 },
+    ],
+    hasFieldKey: false,
+    fieldKeyRef: 'APIPLUS_GOOGLE_K1',
+  }, { listModels: [{ id: 'gemini-a' }], stream })
+  const refresh = env.post({ action: 'refresh', route: 'google' })
+  await inProbe
+  const live = []
+  const liveRun = (async () => {
+    for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) live.push(chunk)
+  })()
+  await liveEntered
+  releaseProbe()
+  await liveRun
+  await refresh
+  const stored = env.stored()
+  const finish = live.find((chunk) => chunk.type === 'finish')
+  check('a live request during a probe retries on the active key',
+    finish?.reason?.kind === 'stop' && live.some((chunk) => chunk.type === 'text-delta'), JSON.stringify(live))
+  check('the probe key, not the healthy active key, is attributed the failure',
+    starts.join(',') === [k2, k1].join(','), JSON.stringify(starts))
+  check('the healthy active key survives a probe race',
+    stored.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.state === 'active'
+      && stored.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K2')?.state === 'exhausted',
+    JSON.stringify(stored.keys))
+}
+
+// 27. Refresh is coalesced per route, not for the whole plugin.
+{
+  const calls = []
+  const stream = (request, values) => {
+    const ref = request.provider === 'google' ? 'GOOGLE_API_KEY' : 'OTHER_API_KEY'
+    calls.push(values.get(ref))
+    return refusedWith(429, RATE)
+  }
+  const env = await boot('refresh-two-routes', {
+    GOOGLE_API_KEY: 'sk-google',
+    APIPLUS_GOOGLE_K1: 'sk-google',
+    OTHER_API_KEY: 'sk-other',
+    APIPLUS_OTHER_K1: 'sk-other',
+  }, undefined, {
+    fields: { google: 'GOOGLE_API_KEY', other: 'OTHER_API_KEY' },
+    listModels: [{ id: 'm1' }],
+    stream,
+  }, {
+    google: { keys: [{ ref: 'APIPLUS_GOOGLE_K1', state: 'exhausted', retiredFor: 'limit', exhaustedAt: 0 }], hasFieldKey: false },
+    other: { keys: [{ ref: 'APIPLUS_OTHER_K1', state: 'exhausted', retiredFor: 'limit', exhaustedAt: 0 }], hasFieldKey: false },
+  })
+  const first = await env.post({ action: 'refresh', route: 'google' })
+  const second = await env.post({ action: 'refresh', route: 'other' })
+  check('refresh records a manual outcome for each route',
+    first.lastProbe?.mode === 'manual' && second.lastProbe?.mode === 'manual',
+    JSON.stringify({ first: first.lastProbe, second: second.lastProbe }))
+  check('refreshing one route does not silence the next route',
+    calls.length === 2 && env.stored('other')?.lastProbe?.mode === 'manual', JSON.stringify({ calls }))
+}
+
+// 28. Two route ids that share a slug still get distinct generated references.
+{
+  const env = await boot('slug-collision', {
+    DOT_API_KEY: 'sk-dot-active',
+    DASH_API_KEY: 'sk-dash-active',
+  }, undefined, {
+    fields: { 'a.b': 'DOT_API_KEY', 'a-b': 'DASH_API_KEY' },
+  }, {
+    'a.b': { keys: [{ ref: 'DOT_API_KEY', state: 'active', addedAt: 1 }], hasFieldKey: false },
+    'a-b': { keys: [{ ref: 'DASH_API_KEY', state: 'active', addedAt: 1 }], hasFieldKey: false },
+  })
+  const first = await env.post({ action: 'add', route: 'a.b', key: 'sk-dot-extra' })
+  const second = await env.post({ action: 'add', route: 'a-b', key: 'sk-dash-extra' })
+  const dotRef = first.keys[1]?.ref
+  const dashRef = second.keys[1]?.ref
+  check('two route ids with the same slug get distinct generated references',
+    dotRef !== undefined && dashRef !== undefined && dotRef !== dashRef, JSON.stringify({ dotRef, dashRef }))
+  check('the two colliding routes store their own extra keys',
+    env.values.get(dotRef) === 'sk-dot-extra' && env.values.get(dashRef) === 'sk-dash-extra',
+    JSON.stringify({ dot: env.values.get(dotRef), dash: env.values.get(dashRef) }))
+  check('the field credentials of both routes survive',
+    env.values.get('DOT_API_KEY') === 'sk-dot-active' && env.values.get('DASH_API_KEY') === 'sk-dash-active',
+    JSON.stringify([...env.values.entries()]))
+}
+
+// 29. HTTP guards: malformed JSON is a caller error, the media type is exact,
+// a 405 names its allowed method, and an unsafe route is refused.
+{
+  const env = await boot('http-guards', { [FIELD]: 'AIza-first', APIPLUS_GOOGLE_K1: 'AIza-second' }, twoKeys)
+  const badJson = await env.http({ path: '/api-plus/keys', method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' })
+  check('malformed JSON is a 400', badJson.status === 400 && badJson.json?.error === 'request body is not valid JSON', JSON.stringify(badJson))
+  const mediaType = await env.http({
+    path: '/api-plus/keys',
+    method: 'POST',
+    headers: { 'content-type': 'text/plain; x=application/json' },
+    body: '{"action":"nope"}',
+  })
+  check('a non-JSON media type is refused as 415', mediaType.status === 415, JSON.stringify(mediaType))
+  const wrongMethod = await env.http({ path: '/api-plus/state', method: 'POST' })
+  check('a wrong method sends Allow on its 405', wrongMethod.status === 405 && wrongMethod.headers.allow === 'GET', JSON.stringify(wrongMethod))
+  const badRoute = await env.http({ path: '/api-plus/state?route=__proto__', method: 'GET' })
+  check('an unsafe route is a 400, not a fabricated view', badRoute.status === 400, JSON.stringify(badRoute))
 }
 
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)

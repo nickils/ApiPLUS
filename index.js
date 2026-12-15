@@ -1,7 +1,7 @@
 /**
  * ApiPLUS - multiple API keys per provider, with automatic failover.
  *
- * Design (verified against DSH 0.3.0-rc.1):
+ * Design (verified against DSH 0.3.0-rc.2):
  *  - A provider profile stores an `apiKeyEnv` *reference*, and the pi-ai adapter
  *    resolves that reference through `ctx.credentials` on every request. So the
  *    active key is whatever the credential store holds for that reference; this
@@ -25,6 +25,7 @@
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 
 /** Stable plugin id; also the route prefix and state directory name. */
 const PLUGIN_ID = 'api-plus'
@@ -185,6 +186,9 @@ function classifyFailure(failure) {
   // outlives it. It comes first because the walls below also match the
   // `PERMISSION_DENIED` that carries a "billing is not enabled" verdict.
   if (BALANCE_DEAD.test(message)) return RETIRE_MONEY
+  // DSH's account-quota code names the shared account allowance, not a per-key
+  // window, so it outranks the loose quota wording the providers all reuse.
+  if (code === 'ACCOUNT_QUOTA') return RETIRE_MONEY
   // 3. A firewall, region or policy wall: the key is fine, so retire nothing.
   if (NOT_KEY_SPECIFIC.test(message)) return undefined
   // 4. This request being too large is never the key's fault, whatever the code
@@ -218,13 +222,14 @@ function classifyFailure(failure) {
   // project that has no access to a model, or an API that was never enabled, and
   // those walls are already filtered above - what is left is a genuine refusal.
   if (status === 403) return RETIRE_KEY
+  // 11b. DSH normalises provider failures to semantic codes and often drops the
+  // HTTP status. RATE_LIMIT and QUOTA are quota windows; QUOTA is money only when
+  // the balance wording above already claimed it. A bare 429 is a limit too.
+  if (code === 'RATE_LIMIT' || code === 'QUOTA') return RETIRE_LIMIT
+  if (status === 429) return RETIRE_LIMIT
   // 12. An allowance attached to the key alone (a per-key cap or trial key): the
   // secret is real, only its window is spent, so it rotates like any limit.
   if (KEY_ALLOWANCE.test(message)) return RETIRE_LIMIT
-  // Only an account-level code is self-evidently the balance. A bare QUOTA code
-  // is not: providers use it for per-model and per-minute windows too, and those
-  // were vetoed above or carry no money wording here.
-  if (code === 'ACCOUNT_QUOTA') return RETIRE_MONEY
   // 13. A calendar cap that named no window word above still refills on its own.
   if (PERIOD_SPENT.test(message)) return RETIRE_LIMIT
   // 14. Google's generic 429 body is "Resource has been exhausted (e.g. check
@@ -254,22 +259,43 @@ function quotaWall(failure) {
 }
 
 /**
+ * Failure codes DSH's runtime or adapters produce before a provider answered.
+ * DSH normalises every failure to an upper-case `LLM_FAILURE_CODES` code, so
+ * "all caps" no longer distinguishes a provider reply from a local/transport
+ * failure. These must never be read as proof that a credential was accepted.
+ */
+const NO_ANSWER_CODES = new Set([
+  'ABORTED', 'CLIENT_UPGRADE_REQUIRED', 'DISCOVERY_FAILED', 'DISCOVERY_UNSUPPORTED',
+  'DUPLICATE_ADAPTER', 'DUPLICATE_DIRECTORY', 'DUPLICATE_DISCOVERY', 'INVALID_ADAPTER',
+  'INVALID_CATALOG', 'INVALID_CONFIG', 'INVALID_DIRECTORY', 'INVALID_DISCOVERY',
+  'INVALID_MODEL_CONTEXT', 'INVALID_MODEL_INFO', 'INVALID_MODEL_MAX_TOKENS',
+  'INVALID_MODEL_REASONING', 'INVALID_PREPARED_CALL', 'INVALID_REPLAY_STATE',
+  'MISSING_CREDENTIAL', 'NO_ADAPTER', 'NO_CREDENTIAL_STORE', 'NO_DISCOVERY',
+  'PI_AI_ERROR', 'REGISTRATION_DISPOSED', 'REQUEST_EXTENSION', 'REQUEST_HEADERS',
+  'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT', 'UNKNOWN', 'UNSTORABLE_PROVIDER_ID',
+])
+
+/**
  * Whether a failure came back from the provider rather than from the call
  * failing outright.
  *
  * A provider's answer carries an HTTP status or one of its own error codes
  * (`INVALID_REQUEST`, `UNKNOWN_MODEL`, `HTTP_503`), and a provider only answers
- * a request it accepted the credential for. A thrown transport error carries a
- * JavaScript error name instead (`Error`, `AbortError`) and no status, so it
- * says nothing about the key.
+ * a request it accepted the credential for. A transport, config or runtime
+ * failure carries one of the {@link NO_ANSWER_CODES} and says nothing about the
+ * key, even though DSH also spells those codes in upper case.
  * @param failure - the failure a probe request reported.
  */
 function providerAnswered(failure) {
   if (failure === undefined || failure === null) return false
   const status = Number.parseInt(String(failure.status ?? ''), 10)
   if (Number.isFinite(status) && status > 0) return true
-  // An all-caps token is a provider code; a JavaScript error name is mixed case.
-  return typeof failure.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(failure.code)
+  if (typeof failure.code !== 'string') return false
+  // Codes the runtime raises before the provider is reached are not answers.
+  if (NO_ANSWER_CODES.has(failure.code)) return false
+  // An all-caps token is a provider or adapter code; a JavaScript error name is
+  // mixed case. DSH's HTTP_<n> codes also arrive here without a status.
+  return /^[A-Z][A-Z0-9_]*$/.test(failure.code)
 }
 
 /** Mask a secret for display: enough to recognize, not enough to use. */
@@ -290,12 +316,32 @@ function derivedRef(route) {
   return `${routeSlug(route)}_API_KEY`
 }
 
+/** A ping of the exact route for generated references; the slug alone is lossy. */
+function routeHash(route) {
+  return createHash('sha1').update(String(route)).digest('hex').slice(0, 8).toUpperCase()
+}
+
+/** A pasted NAME=value line or a quoted paste: the card refuses both. */
+const ENV_LINE = /^[A-Z][A-Z0-9_]*=[^=]/
+
+/** Whether the value is wrapped in one matching pair of quotes. */
+function isQuotedValue(value) {
+  const first = value[0]
+  if (first !== '"' && first !== "'" && first !== '`') return false
+  return value.length > 1 && value.endsWith(first)
+}
+
 /** Validate and trim one supplied key. */
 function normalizeKey(raw) {
-  const value = String(raw ?? '').trim()
+  if (typeof raw !== 'string') return { ok: false, reason: 'not-a-string' }
+  const value = raw.trim()
   if (value.length === 0) return { ok: false, reason: 'blank' }
   if (value.length > MAX_KEY_CHARS) return { ok: false, reason: 'too-long' }
-  if (!LEGAL_KEY.test(value)) return { ok: false, reason: 'illegal-characters' }
+  // Mirror the Models card's judge, so the JSON route cannot store a paste the
+  // card itself refuses.
+  if (ENV_LINE.test(value) || isQuotedValue(value) || !LEGAL_KEY.test(value)) {
+    return { ok: false, reason: 'illegal-characters' }
+  }
   return { ok: true, value }
 }
 
@@ -329,15 +375,73 @@ function createLocks() {
     const previous = tails.get(name) ?? Promise.resolve()
     let release
     const gate = new Promise((resolve) => { release = resolve })
-    tails.set(name, previous.then(() => gate))
+    const tail = previous.then(() => gate)
+    tails.set(name, tail)
     await previous
     try {
       return await operation()
     } finally {
       release()
-      if (tails.get(name) === gate) tails.delete(name)
+      if (tails.get(name) === tail) tails.delete(name)
     }
   }
+}
+
+/** The states a stored pool entry may have. */
+const KEY_STATES = new Set(['active', 'ready', 'exhausted', 'missing'])
+/** The reasons a stored pool entry may have been retired for. */
+const RETIRED_FOR = new Set([RETIRE_KEY, RETIRE_MONEY, RETIRE_LIMIT])
+
+/** Keep only the public shape of a stored probe record. */
+function sanitizeProbe(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = {}
+  for (const field of ['mode', 'model', 'reason', 'how', 'refusal']) {
+    if (typeof value[field] === 'string') record[field] = value[field]
+  }
+  for (const field of ['at', 'checked', 'recovered']) {
+    if (Number.isFinite(value[field])) record[field] = value[field]
+  }
+  return record
+}
+
+/**
+ * Trust only the documented shape of one persisted pool. A hand-edited or
+ * older entry must never reach a lookup and break a whole route.
+ * @param raw - the pool object read from state.json.
+ * @returns the cleaned pool, or undefined when the outer shape is wrong.
+ */
+function sanitizePool(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.keys)) return undefined
+  const seen = new Set()
+  const keys = []
+  for (const key of raw.keys) {
+    if (keys.length >= MAX_KEYS_PER_PROVIDER) break
+    if (key === null || typeof key !== 'object' || Array.isArray(key)) continue
+    if (typeof key.ref !== 'string' || !legalRef(key.ref) || seen.has(key.ref)) continue
+    if (!KEY_STATES.has(key.state)) continue
+    seen.add(key.ref)
+    const clean = { ref: key.ref, state: key.state }
+    if (Number.isFinite(key.addedAt)) clean.addedAt = key.addedAt
+    if (Number.isFinite(key.exhaustedAt)) clean.exhaustedAt = key.exhaustedAt
+    if (RETIRED_FOR.has(key.retiredFor)) clean.retiredFor = key.retiredFor
+    if (Number.isInteger(key.sweeps) && key.sweeps >= 0) clean.sweeps = key.sweeps
+    keys.push(clean)
+  }
+  const pool = { keys }
+  if (typeof raw.activeRef === 'string' && legalRef(raw.activeRef)) pool.activeRef = raw.activeRef
+  if (typeof raw.fieldKeyRef === 'string' && legalRef(raw.fieldKeyRef)) pool.fieldKeyRef = raw.fieldKeyRef
+  if (raw.hasFieldKey === true) pool.hasFieldKey = true
+  if (Number.isFinite(raw.lastProbeAt)) pool.lastProbeAt = raw.lastProbeAt
+  const lastProbe = sanitizeProbe(raw.lastProbe)
+  if (lastProbe !== undefined) pool.lastProbe = lastProbe
+  const lastQuickProbe = sanitizeProbe(raw.lastQuickProbe)
+  if (lastQuickProbe !== undefined) pool.lastQuickProbe = lastQuickProbe
+  if (typeof raw.lastError === 'string') pool.lastError = raw.lastError
+  if (raw.sharedBlock !== null && typeof raw.sharedBlock === 'object' && Number.isFinite(raw.sharedBlock.at)) {
+    pool.sharedBlock = { at: raw.sharedBlock.at }
+  }
+  return pool
 }
 
 /**
@@ -359,7 +463,8 @@ class ApiPlusRuntime {
     this.probeCalls = new WeakSet()
     /** Calls this plugin replays itself; the listener must pass them straight through. */
     this.selfCalls = new WeakSet()
-    this.lastManualRefreshAt = 0
+    /** Per-route clock for coalescing rapid Refresh presses. */
+    this.lastManualRefreshAt = new Map()
     /** Live model requests per route, so a second one can take its own key. */
     this.inFlight = new Map()
     this.file = join(profileDirectory(), PLUGIN_ID, 'state.json')
@@ -401,13 +506,23 @@ class ApiPlusRuntime {
         for (const [route, pool] of Object.entries(providers)) {
           // A stored key that is not a legal route, or a pool of the wrong
           // shape, is dropped rather than trusted.
-          if (!safeRoute(route) || pool === null || typeof pool !== 'object' || !Array.isArray(pool.keys)) continue
-          this.pools.set(route, pool)
+          if (!safeRoute(route)) continue
+          const clean = sanitizePool(pool)
+          if (clean !== undefined) this.pools.set(route, clean)
         }
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') {
-        this.logger?.warn?.(`${PLUGIN_ID}: ignoring unreadable state file (${error?.code ?? 'error'})`)
+        this.logger?.warn?.(`${PLUGIN_ID}: ignoring unreadable state file (${error?.code ?? error?.name ?? 'error'})`)
+        if (error instanceof SyntaxError) {
+          try {
+            // Keep the unreadable file so its pool order can be recovered by hand
+            // instead of the first save silently replacing it.
+            await rename(this.file, `${this.file}.bad-${Date.now()}`)
+          } catch {
+            // Best effort: the warning above is still the only record if this fails.
+          }
+        }
       }
     }
   }
@@ -479,8 +594,12 @@ class ApiPlusRuntime {
   /** A generated credential reference not used by any key of this pool yet. */
   freshRef(route, pool) {
     const used = new Set(pool.keys.map((key) => key.ref))
+    // The readable slug alone is lossy (`a.b` and `a-b` both become `A_B`), so
+    // the exact route is digested too. A double underscore cannot occur in a
+    // slug, so no reference generated in the old shape collides with this one.
+    const tag = routeHash(route)
     for (let ordinal = 1; ordinal <= MAX_KEYS_PER_PROVIDER + 1; ordinal += 1) {
-      const ref = `APIPLUS_${routeSlug(route)}_K${ordinal}`
+      const ref = `APIPLUS_${routeSlug(route)}__${tag}_K${ordinal}`
       if (!used.has(ref)) return ref
     }
     return undefined
@@ -489,29 +608,37 @@ class ApiPlusRuntime {
   /**
    * Copy the provider field's own key out of the provider reference.
    *
-   * Key 1 lives in the reference the provider profile names, which is exactly
-   * the slot another key must be written into. Before that first overwrite its
-   * value is copied to a reference of its own, so an exhausted key 1 can still
-   * be retried later instead of being destroyed by the switch.
+   * The key living in the provider field uses the reference the provider profile
+   * names, which is exactly the slot another key must be written into. Before
+   * that overwrite its value is copied to a reference of its own, so it can
+   * still be retried later instead of being destroyed by the switch.
    * @param route - provider route id.
    * @param pool - that route's pool.
+   * @returns whether the field is safe to overwrite: true when no pool key lives
+   *   there or the copy succeeded, false when it needed to be copied and could not be.
    */
   async detachPrimary(route, pool) {
     const target = this.targetRef(route)
-    const primary = pool.keys[0]
-    if (primary === undefined || primary.ref !== target) return
+    const primary = pool.keys.find((key) => key.ref === target)
+    if (primary === undefined) return true
     const credentials = this.credentials
-    if (credentials === undefined) return
+    if (credentials === undefined) return false
     const value = await this.valueOf(primary)
-    if (value === undefined) return
+    if (value === undefined) return false
     const ref = this.freshRef(route, pool)
-    if (ref === undefined) return
-    await credentials.set(ref, value)
+    if (ref === undefined) return false
+    try {
+      await credentials.set(ref, value)
+    } catch {
+      return false
+    }
     primary.ref = ref
+    if (pool.activeRef === target) pool.activeRef = ref
+    if (pool.fieldKeyRef === target) pool.fieldKeyRef = ref
     // From here on no pool entry lives in the provider's own field: the field
-    // mirrors whichever key is active, so the list is no longer "key 1 plus the
-    // rest".
+    // mirrors whichever key is active, so the list is no longer "key 1 plus the rest".
     pool.hasFieldKey = false
+    return true
   }
 
   /** Index of the key that currently serves requests, or -1 when none does. */
@@ -553,6 +680,26 @@ class ApiPlusRuntime {
     if (fieldValue === undefined) return -1
     for (const [index, key] of pool.keys.entries()) {
       if (await this.valueOf(key) === fieldValue) return index
+    }
+    return -1
+  }
+
+  /**
+   * Index of the key whose value is in the provider field right now, without
+   * trusting the active pointer. A probe can put another key there temporarily,
+   * and a failed request must be attributed to the key it actually resolved.
+   * @param route - provider route id.
+   * @param pool - that route's pool.
+   * @returns the matching index, or -1 when the field holds no pool key.
+   */
+  async fieldRefIndexOf(route, pool) {
+    if (pool === undefined || pool.keys.length === 0) return -1
+    const fieldValue = await this.valueOf({ ref: this.targetRef(route) })
+    if (fieldValue === undefined) return -1
+    const active = this.activeIndexOf(pool)
+    if (active >= 0 && await this.valueOf(pool.keys[active]) === fieldValue) return active
+    for (const [index, key] of pool.keys.entries()) {
+      if (index !== active && await this.valueOf(key) === fieldValue) return index
     }
     return -1
   }
@@ -620,7 +767,10 @@ class ApiPlusRuntime {
     if (pool === undefined || credentials === undefined || index < 0) return -1
     // Serving a key other than the one already in the provider field would
     // overwrite it, so the field's own key is preserved first.
-    if (index > 0) await this.detachPrimary(route, pool)
+    if (index > 0 && !(await this.detachPrimary(route, pool))) {
+      this.logger?.warn?.(`${PLUGIN_ID}: could not preserve the key in the provider field for "${route}"`)
+      return -1
+    }
     const value = await this.valueOf(pool.keys[index])
     if (value === undefined) {
       this.markKey(route, index, 'missing')
@@ -645,7 +795,9 @@ class ApiPlusRuntime {
       await this.save()
       return index
     } catch (error) {
-      pool.lastError = `could not write credential ${ref}: ${error?.message ?? 'write failed'}`
+      // Persist only the reference and an error code: a seam message may carry a
+      // local path, and the card maps this prefix to its own copy.
+      pool.lastError = `could not write credential ${ref} (${error?.code ?? error?.name ?? 'write failed'})`
       this.logger?.warn?.(`${PLUGIN_ID}: could not store the active key for "${route}" (${error?.code ?? 'write failed'})`)
       return -1
     }
@@ -742,19 +894,30 @@ class ApiPlusRuntime {
   }
 
   /**
-   * Mark the active key exhausted and activate the next usable one.
+   * Mark the key this request used exhausted and make a usable key serve next.
    * @param route - provider route id.
-   * @param onlyRef - when given, only retire this reference (guards against rotating a key that already rotated).
-   * @returns whether another key took over.
+   * @param onlyRef - the reference the failed request actually used, when known;
+   *   it may no longer be the active one because a concurrent request moved on.
+   * @returns whether a usable key is now serving.
    */
   async advance(route, onlyRef, reason) {
     return this.withLock(`pool:${route}`, async () => {
       const pool = this.poolOf(route)
       if (pool === undefined) return false
-      const index = this.candidateIndexOf(pool)
-      if (index < 0) return false
-      if (onlyRef !== undefined && pool.keys[index].ref !== onlyRef) return false
-      this.markKey(route, index, 'exhausted', reason)
+      let index
+      if (onlyRef !== undefined) {
+        // Attribute the failure to the key the request used, not to whichever
+        // key a newer request has since made active.
+        index = pool.keys.findIndex((key) => key.ref === onlyRef)
+        if (index < 0) return false
+      } else {
+        index = this.candidateIndexOf(pool)
+        if (index < 0) return false
+      }
+      const key = pool.keys[index]
+      // A key another request already retired keeps its verdict; this request
+      // still gets to replay on whichever key is serving now.
+      if (key.state !== 'exhausted') this.markKey(route, index, 'exhausted', reason)
       // A spent account allowance is shared by every key of that account: note
       // it so the rest of the pool is not spent proving the same thing.
       if (reason === RETIRE_MONEY) pool.sharedBlock = { at: Date.now() }
@@ -885,6 +1048,9 @@ class ApiPlusRuntime {
     return this.withLock(`pool:${route}`, async () => {
       const pool = this.poolOf(route)
       if (pool === undefined) return -1
+      // A background sweep must not borrow the provider's live credential slot
+      // while a real request is streaming on it.
+      if (mode !== 'manual' && (this.inFlight.get(route) ?? 0) > 0) return -1
       /**
        * Record what this pass achieved. A refresh that changes no key state was
        * otherwise indistinguishable from a button that does nothing.
@@ -962,12 +1128,21 @@ class ApiPlusRuntime {
           }
           return true
         })
-      if (candidates.length === 0) return finish({ checked: 0, reason: 'nothing-to-check' })
+      if (candidates.length === 0) {
+        // A background sweep with nothing eligible has nothing to report; only a
+        // manual press should record a visible outcome.
+        return mode === 'manual' ? finish({ checked: 0, reason: 'nothing-to-check' }) : -1
+      }
       const models = await this.probeModels(route)
       // A provider with no model to call cannot be tested at all. Say so, rather
       // than returning as though the keys had been tried and refused.
       if (models.length === 0) return finish({ checked: 0, reason: 'no-model' })
       const target = this.targetRef(route)
+      // A probe writes candidate secrets into the provider's own credential slot.
+      // Preserve the key living there first, or adopting/restoring would destroy it.
+      if (!(await this.detachPrimary(route, pool))) {
+        return finish({ checked: 0, reason: 'error' })
+      }
       const previousIndex = this.activeIndexOf(pool)
       const previous = await this.valueOf(pool.keys[previousIndex] ?? {})
       let checked = 0
@@ -975,6 +1150,13 @@ class ApiPlusRuntime {
       let lastWritten = -1
       /** Keys this pass retired, so a pass never leaves the field on a dead key. */
       const retired = new Set()
+      /**
+       * The first usable key of a manual pass. It is adopted only after every
+       * candidate has been checked, so Refresh now actually tests the whole pool.
+       */
+      let recoveredIndex = -1
+      let recoveredHow
+      let recoveredValue
       for (const { key, index } of candidates) {
         const value = await this.valueOf(key)
         if (value === undefined) {
@@ -1056,16 +1238,26 @@ class ApiPlusRuntime {
         // "accepted" refusal still proves the credential works.
         if (rejected === undefined && (served || accepted !== undefined)) {
           const how = served ? 'served' : 'accepted'
-          adopt(index, how)
-          // The per-call restore above put the previous key back; the adopted
-          // key is the one live requests now resolve, so it must own the field.
-          try {
-            await credentials.set(target, value)
-            lastWritten = index
-          } catch {
-            // A write failure leaves the old value; the state still says active.
+          if (mode !== 'manual') {
+            adopt(index, how)
+            // The per-call restore above put the previous key back; the adopted
+            // key is the one live requests now resolve, so it must own the field.
+            try {
+              await credentials.set(target, value)
+              lastWritten = index
+            } catch {
+              // A write failure leaves the old value; the state still says active.
+            }
+            return finish({ checked, model: models[0], reason: 'recovered', how, recovered: index })
           }
-          return finish({ checked, model: models[0], reason: 'recovered', how, recovered: index })
+          // Manual refresh checks every key; the first usable one is adopted
+          // after the whole list has been walked.
+          if (recoveredIndex < 0) {
+            recoveredIndex = index
+            recoveredHow = how
+            recoveredValue = value
+          }
+          continue
         }
         // A key set aside as broke that now answers with a quota wall was never
         // broke: the account is alive and only the window is closed. That also
@@ -1090,6 +1282,24 @@ class ApiPlusRuntime {
           note('error')
         }
         this.logger?.debug?.(`${PLUGIN_ID}: "${route}" key ${index + 1} still unusable (${mode})`)
+      }
+      if (recoveredIndex >= 0) {
+        adopt(recoveredIndex, recoveredHow)
+        // The per-call restore put the old active key back; the adopted key must
+        // now own the field for live requests.
+        try {
+          await credentials.set(target, recoveredValue)
+          lastWritten = recoveredIndex
+        } catch {
+          // A write failure leaves the old value; the state still says active.
+        }
+        return finish({
+          checked,
+          model: models[0],
+          reason: 'recovered',
+          how: recoveredHow,
+          recovered: recoveredIndex,
+        })
       }
       // Nothing recovered: put the working key back, so probes never break a live route.
       if (previous !== undefined) {
@@ -1119,6 +1329,9 @@ class ApiPlusRuntime {
   async probeAll(reason) {
     for (const [route, pool] of this.pools) {
       if (!pool?.keys?.some((key) => key.state === 'exhausted')) continue
+      // A provider the Models page no longer declares cannot be probed; its pool
+      // stays visible so the user can still clear the remaining keys.
+      if (this.entryOf(route) === undefined) continue
       try {
         await this.probe(route, reason)
       } catch (error) {
@@ -1137,7 +1350,7 @@ class ApiPlusRuntime {
    */
   async addKey(route, draft) {
     const checked = normalizeKey(draft)
-    if (!checked.ok) throw new BadRequest(`the API key ${checked.reason.replace('-', ' ')}`)
+    if (!checked.ok) throw new BadRequest(`the API key ${checked.reason.replaceAll('-', ' ')}`)
     if (!safeRoute(route)) throw new BadRequest('a provider route is required')
     // Only a route the Models page actually declares may be managed: an unknown
     // route would otherwise let a caller write into an arbitrary credential
@@ -1147,7 +1360,10 @@ class ApiPlusRuntime {
     if (credentials === undefined) throw new BadRequest('the credential store is unavailable')
 
     return this.withLock(`pool:${route}`, async () => {
-      const pool = this.poolOf(route, true)
+      const current = this.poolOf(route)
+      // Work on a copy so a refused add (duplicate secret, no free slot) cannot
+      // leave a materialised key or the field's adoption behind in the live pool.
+      const pool = current === undefined ? { keys: [] } : { ...current, keys: [...current.keys] }
       if (pool.keys.length >= MAX_KEYS_PER_PROVIDER) {
         throw new BadRequest(`a provider holds at most ${MAX_KEYS_PER_PROVIDER} keys`)
       }
@@ -1176,6 +1392,12 @@ class ApiPlusRuntime {
 
       await credentials.set(ref, checked.value)
       pool.keys.push({ ref, state: 'ready', addedAt: Date.now() })
+      if (current === undefined) {
+        this.pools.set(route, pool)
+      } else {
+        current.keys = pool.keys
+        current.hasFieldKey = pool.hasFieldKey
+      }
       if (this.activeIndexOf(pool) < 0) await this.activate(route)
       else await this.save()
       return this.view(route)
@@ -1219,6 +1441,8 @@ class ApiPlusRuntime {
         // Drop the whole entry and persist the removal, so a deleted pool cannot
         // reappear on the next start as a ghost with no stored secret.
         this.pools.delete(route)
+        this.lastManualRefreshAt.delete(route)
+        this.probeModelCache?.delete(route)
       }
       await this.save()
 
@@ -1235,15 +1459,14 @@ class ApiPlusRuntime {
     })
   }
 
-  /** Run the recovery probe on demand, coalescing rapid clicks. */
+  /** Run the recovery probe on demand, coalescing rapid clicks on one route. */
   async manualRefresh(route) {
+    if (!safeRoute(route)) throw new BadRequest('a provider route is required')
+    if (this.poolOf(route) === undefined) return this.view(route)
     const now = Date.now()
-    if (now - this.lastManualRefreshAt < MANUAL_REFRESH_MIN_GAP_MS) {
-      return this.view(route)
-    }
-    this.lastManualRefreshAt = now
-    if (typeof route === 'string' && route.length > 0) await this.probe(route, 'manual')
-    else await this.probeAll('manual')
+    if (now - (this.lastManualRefreshAt.get(route) ?? 0) < MANUAL_REFRESH_MIN_GAP_MS) return this.view(route)
+    this.lastManualRefreshAt.set(route, now)
+    await this.probe(route, 'manual')
     return this.view(route)
   }
 
@@ -1256,7 +1479,7 @@ class ApiPlusRuntime {
    */
   async replaceKey(route, ref, draft) {
     const checked = normalizeKey(draft)
-    if (!checked.ok) throw new BadRequest(`the API key ${checked.reason.replace('-', ' ')}`)
+    if (!checked.ok) throw new BadRequest(`the API key ${checked.reason.replaceAll('-', ' ')}`)
     if (!safeRoute(route) || !legalRef(ref)) throw new BadRequest('a provider route and a key reference are required')
     if (this.entryOf(route) === undefined) throw new BadRequest('that provider is not configurable here')
     const credentials = this.credentials
@@ -1277,7 +1500,14 @@ class ApiPlusRuntime {
       delete key.retiredFor
       delete key.sweeps
       // Keep the provider field in step when this key is the one being served.
-      if (index === this.candidateIndexOf(pool)) await credentials.set(this.targetRef(route), checked.value)
+      if (index === this.candidateIndexOf(pool)) {
+        if (this.activeIndexOf(pool) < 0) {
+          // A replaced key can be the only usable one: make it active, not just ready.
+          await this.activate(route)
+        } else {
+          await credentials.set(this.targetRef(route), checked.value)
+        }
+      }
       await this.save()
       return this.view(route)
     })
@@ -1288,13 +1518,16 @@ class ApiPlusRuntime {
   /** The client-safe view of one route's pool: references, states, masked previews. */
   async view(route) {
     const pool = this.poolOf(route)
-    const active = this.activeIndexOf(pool)
+    // Read a snapshot: the loop awaits credential previews, and a concurrent
+    // mutation must not shift the indices reported for the list that was read.
+    const snapshot = pool === undefined ? undefined : { ...pool, keys: [...pool.keys] }
+    const active = this.activeIndexOf(snapshot)
     // The key whose value the card's own "API key?" field is showing: the
     // serving key, or the last one written there when no key can serve.
-    const inField = await this.fieldKeyIndex(route, pool)
-    const inFieldRef = inField >= 0 ? pool.keys[inField].ref : undefined
+    const inField = await this.fieldKeyIndex(route, snapshot)
+    const inFieldRef = inField >= 0 ? snapshot.keys[inField].ref : undefined
     const keys = []
-    for (const [index, key] of (pool?.keys ?? []).entries()) {
+    for (const [index, key] of (snapshot?.keys ?? []).entries()) {
       // The card shows the credential service's own preview, so ask for the same
       // one instead of formatting a preview of our own.
       let masked = ''
@@ -1330,11 +1563,11 @@ class ApiPlusRuntime {
       fieldRef: this.targetRef(route),
       fieldKeyRef: inFieldRef ?? null,
       /** Whether the list starts with the card's own field as key 1. */
-      hasFieldKey: pool?.hasFieldKey === true,
-      lastProbeAt: pool?.lastProbeAt ?? null,
+      hasFieldKey: snapshot?.hasFieldKey === true,
+      lastProbeAt: snapshot?.lastProbeAt ?? null,
       /** The outcome of the last recovery probe, so a refresh is never silent. */
-      lastProbe: pool?.lastProbe ?? null,
-      error: pool?.lastError ?? null,
+      lastProbe: snapshot?.lastProbe ?? null,
+      error: snapshot?.lastError ?? null,
       maxKeys: MAX_KEYS_PER_PROVIDER,
     }
   }
@@ -1398,11 +1631,12 @@ function sameOrigin(request) {
 }
 
 /** Write one JSON response; never cached, never echoed to another origin. */
-function sendJson(response, status, value) {
+function sendJson(response, status, value, headers = {}) {
   response.writeHead(status, {
     'cache-control': 'no-store',
     'content-type': 'application/json; charset=utf-8',
     'x-content-type-options': 'nosniff',
+    ...headers,
   })
   response.end(JSON.stringify(value))
 }
@@ -1418,7 +1652,12 @@ async function readJson(request) {
     chunks.push(buffer)
   }
   if (size === 0) return {}
-  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  let parsed
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw new BadRequest('request body is not valid JSON')
+  }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new BadRequest('a JSON object is required')
   return parsed
 }
@@ -1441,23 +1680,27 @@ function registerRoutes(ctx, runtime) {
 
   add(`${prefix}/state`, async (request, response) => {
     if (!sameOrigin(request)) return sendJson(response, 403, { error: 'untrusted origin' })
-    if (request.method !== 'GET') return sendJson(response, 405, { error: 'method not allowed' })
+    if (request.method !== 'GET') return sendJson(response, 405, { error: 'method not allowed' }, { allow: 'GET' })
     try {
       await runtime.load()
       const query = new URL(request.url ?? prefix, 'http://localhost').searchParams.get('route')
-      if (typeof query === 'string' && query.length > 0) return sendJson(response, 200, await runtime.view(query))
+      if (query !== null) {
+        if (!safeRoute(query)) return sendJson(response, 400, { error: 'a provider route is required' })
+        return sendJson(response, 200, await runtime.view(query))
+      }
       return sendJson(response, 200, await runtime.viewAll())
     } catch (error) {
-      return sendJson(response, 500, { error: error instanceof Error ? error.message : 'state read failed' })
+      ctx.logger?.warn?.(`${PLUGIN_ID}: state read failed (${error?.name ?? 'error'})`)
+      return sendJson(response, 500, { error: 'state read failed' })
     }
   })
 
   add(`${prefix}/keys`, async (request, response) => {
     if (!sameOrigin(request)) return sendJson(response, 403, { error: 'untrusted origin' })
-    if (request.method !== 'POST') return sendJson(response, 405, { error: 'method not allowed' })
+    if (request.method !== 'POST') return sendJson(response, 405, { error: 'method not allowed' }, { allow: 'POST' })
     try {
-      const type = String(request.headers['content-type'] ?? '')
-      if (!type.toLowerCase().includes('application/json')) {
+      const type = String(request.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase()
+      if (type !== 'application/json') {
         return sendJson(response, 415, { error: 'application/json is required' })
       }
       const body = await readJson(request)
@@ -1475,8 +1718,9 @@ function registerRoutes(ctx, runtime) {
           return sendJson(response, 400, { error: 'unknown action' })
       }
     } catch (error) {
-      const status = typeof error?.status === 'number' ? error.status : 500
-      return sendJson(response, status, { error: error instanceof Error ? error.message : 'request failed' })
+      if (error instanceof BadRequest) return sendJson(response, 400, { error: error.message })
+      ctx.logger?.warn?.(`${PLUGIN_ID}: key request failed (${error?.name ?? 'error'}${typeof error?.code === 'string' ? `: ${error.code}` : ''})`)
+      return sendJson(response, 500, { error: 'request failed' })
     }
   })
 
@@ -1536,17 +1780,25 @@ async function* failoverAttempts(runtime, route, options, next, served) {
   // forbids calling `next()` twice within one dispatch, and the second call
   // throws "next() called multiple times" instead of switching keys.
   const first = next()
+  /** The failure to surface if the pool disappears before a scheduled retry. */
+  let lastTerminal
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     const pool = runtime.pools.get(route)
     if (pool === undefined) {
       if (attempt === 0) yield* first
+      else if (lastTerminal !== undefined) yield lastTerminal
       return
     }
     const index = runtime.activeIndexOf(pool)
     const currentRef = index >= 0 ? pool.keys[index].ref : undefined
-    // The first attempt uses the key this request was assigned; a retry uses
-    // whatever the switch has just activated.
-    const inFlightRef = attempt === 0 && served !== undefined ? served : currentRef
+    // Attribute the attempt to the key whose value is in the provider field
+    // right now: a probe can temporarily put another key there, and the active
+    // pointer is then not what the adapter resolved. Fall back to the reference
+    // assigned to this request, then to the active pointer.
+    const usedIndex = await runtime.fieldRefIndexOf(route, pool)
+    const inFlightRef = usedIndex >= 0
+      ? pool.keys[usedIndex].ref
+      : attempt === 0 && served !== undefined ? served : currentRef
     // Chunks that carry no model output (usage, block starts, empty block ends)
     // are held back until the first real delta. A rate-limit response can arrive
     // after those, and discarding them is what lets the request move to another
@@ -1591,7 +1843,7 @@ async function* failoverAttempts(runtime, route, options, next, served) {
         void runtime.save()
       }
     }
-    if (!failed || content || attempts <= 1) {
+    if (!failed || content) {
       for (const held of buffer) yield held
       yield terminal
       return
@@ -1614,6 +1866,7 @@ async function* failoverAttempts(runtime, route, options, next, served) {
       return
     }
     // The held chunks belong to the refused attempt and are dropped.
+    lastTerminal = terminal
   }
 }
 
@@ -1663,6 +1916,9 @@ function registerTimer(ctx, runtime) {
       let stopped = false
       const schedule = (delay) => {
         handle = setTimeout(() => {
+          // The fired handle is dead; keep only the timer that will run next.
+          timers.delete(handle)
+          handle = undefined
           if (cancelled || stopped) return
           void runtime.probeAll(mode).catch(() => {}).finally(() => {
             if (!cancelled && !stopped) schedule(interval)

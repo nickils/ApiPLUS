@@ -29,6 +29,10 @@ const credentials = {
 const llm = {
   listConfigurableProviders: () => [{ provider: 'google', settingsNs: 'providers', settingsPath: ['google'] }],
   listModels: async () => [{ id: 'gemini-test' }],
+  /** A replay re-enters the waterfall through this, as the real adapter does. */
+  stream(request) {
+    return listeners[0] === undefined ? next() : listeners[0](request, () => next())
+  },
 }
 const settings = { describe: () => [{ ns: 'providers', value: { google: { apiKeyEnv: FIELD } } }] }
 const listeners = []
@@ -47,7 +51,7 @@ const ctx = {
   on: () => () => {},
 }
 
-const { apply } = await import('file:///C:/Misc/ApiPLUS/index.js?debug')
+const { apply } = await import(`${new URL('../index.js', import.meta.url).href}?debug`)
 apply(ctx)
 
 async function* next() {

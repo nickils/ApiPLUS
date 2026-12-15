@@ -47,14 +47,18 @@ window.__ModuleLoader__.load({
         noFunds: 'no funds',
         limitReached: 'limit reached',
         missing: 'unavailable',
-        order: 'Tried in order after the key above; an exhausted key is rechecked every hour.',
+        order: 'Tried in order after the key above. Limited keys are rechecked every minute, dead keys every hour; a no-funds key is only rechecked by Refresh now.',
         blank: 'API key is blank',
         illegal: 'API key contains characters that cannot be sent',
         tooLong: 'That API key is too long',
         quoted: 'Paste the key itself, not it wrapped in quotes',
         assigned: 'Paste the key itself, not a NAME=value line',
         failed: 'Could not reach the key manager',
-        allExhausted: 'No key can answer right now. They are rechecked hourly, or press Refresh now.',
+        writeFailed: 'Could not save a key. Check the credential store.',
+        duplicateKey: 'That API key is already in the list.',
+        missingKey: 'That key is no longer in the list.',
+        keyLimit: 'This provider already holds the maximum number of keys.',
+        allExhausted: 'No key can answer right now. Limited keys are rechecked automatically, dead keys hourly; a no-funds key waits for Refresh now.',
         nothingToCheck: 'Nothing to check: every key is in use in the field above.',
         refusalWall: 'Checked {count} with {model} - the provider accepted those keys; that model is out of quota.',
         refusalKey: 'Checked {count} with {model} - the provider rejected those keys.',
@@ -79,14 +83,18 @@ window.__ModuleLoader__.load({
         noFunds: 'нет средств на счёте',
         limitReached: 'лимит исчерпан',
         missing: 'недоступен',
-        order: 'Используются по порядку после ключа выше; исчерпанный ключ проверяется каждый час.',
+        order: 'Используются по порядку после ключа выше. Ключи с лимитом проверяются каждую минуту, отозванные — каждый час; ключ без средств — только по кнопке «Обновить сейчас».',
         blank: 'Ключ API пуст',
         illegal: 'Ключ API содержит недопустимые символы',
         tooLong: 'Ключ API слишком длинный',
         quoted: 'Вставьте сам ключ, без кавычек',
         assigned: 'Вставьте сам ключ, а не строку NAME=value',
         failed: 'Не удалось связаться с менеджером ключей',
-        allExhausted: 'Ни один ключ сейчас не может ответить. Проверка раз в час или по кнопке «Обновить сейчас».',
+        writeFailed: 'Не удалось сохранить ключ. Проверьте хранилище учётных данных.',
+        duplicateKey: 'Этот ключ API уже есть в списке.',
+        missingKey: 'Этого ключа больше нет в списке.',
+        keyLimit: 'У этого провайдера уже максимальное число ключей.',
+        allExhausted: 'Ни один ключ сейчас не может ответить. Ключи с лимитом проверяются автоматически, отозванные — раз в час; ключ без средств ждёт нажатия «Обновить сейчас».',
         nothingToCheck: 'Проверять нечего: все ключи уже в работе.',
         refusalWall: 'Проверено {count} с {model} - провайдер принял эти ключи, но у этой модели закончилась квота.',
         refusalKey: 'Проверено {count} с {model} - провайдер отклонил эти ключи.',
@@ -102,11 +110,41 @@ window.__ModuleLoader__.load({
     function detectLanguage(ctx) {
       try {
         const snapshot = ctx?.locale?.getLocale?.()
-        const id = typeof snapshot?.id === 'string' ? snapshot.id.toLowerCase() : ''
+        // DSH's LocaleSnapshot exposes `active`; the fallback keeps an older
+        // snapshot shape working without making it the primary read.
+        const active = typeof snapshot?.active === 'string'
+          ? snapshot.active
+          : typeof snapshot?.id === 'string' ? snapshot.id : ''
+        const id = active.toLowerCase()
         return id.startsWith('ru') ? 'ru' : 'en'
       } catch {
         return 'en'
       }
+    }
+
+    /** Host refusals translated to local copy, keyed by their stable English text. */
+    const HOST_ERRORS = {
+      'that API key is already in the list': 'duplicateKey',
+      'another key already holds that secret': 'duplicateKey',
+      'that key is not in the pool': 'missingKey',
+      'this provider has no keys': 'missingKey',
+      'a provider holds at most 20 keys': 'keyLimit',
+      'the credential store is unavailable': 'writeFailed',
+      'request failed': 'writeFailed',
+      'state read failed': 'failed',
+    }
+
+    /** Show a host refusal in the reader's language when it is a known one. */
+    function hostError(message, t) {
+      if (typeof message !== 'string') return t('failed')
+      const key = HOST_ERRORS[message]
+      if (key !== undefined) return t(key)
+      if (message.startsWith('the API key ')) {
+        if (message.includes('blank')) return t('blank')
+        if (message.includes('too long')) return t('tooLong')
+        return t('illegal')
+      }
+      return message
     }
 
     // The card judges a typed key in `apiKey.ts`; these mirror it exactly so a
@@ -131,7 +169,8 @@ window.__ModuleLoader__.load({
       if (draft.length === 0) return undefined
       const value = draft.trim()
       if (value.length === 0) return t('blank')
-      if (ENV_LINE.test(value) || isQuoted(value)) return t('assigned')
+      if (ENV_LINE.test(value)) return t('assigned')
+      if (isQuoted(value)) return t('quoted')
       if (!LEGAL_KEY.test(value)) return t('illegal')
       if (value.length > 4096) return t('tooLong')
       return undefined
@@ -312,7 +351,8 @@ window.__ModuleLoader__.load({
         host = null
       }
       const tick = () => {
-        const card = root.closest('li')
+        // Edit cards are list rows; the add-provider draft is a plain div.
+        const card = root.closest('li, [class*="addCard"]')
         const name = card === null || typeof card.className !== 'string' ? '' : card.className
         const opened = card !== null && /rowCardOpen|setupCard|addCard/.test(name)
         if (!opened) {
@@ -492,6 +532,19 @@ window.__ModuleLoader__.load({
       return h('div', {
         className: templates.keyInput,
         style: templates.keyInput === undefined ? keyInputFallbackStyle : undefined,
+        onBlur: (event) => {
+          // A deactivated window keeps the draft: a key copied in another window
+          // can be pasted on return. Focus staying in the row or the card (the
+          // reveal toggle, the card's own Cancel) does not commit either.
+          if (!document.hasFocus()) return
+          const next = event.relatedTarget
+          if (next !== null && next !== undefined && typeof next.nodeType === 'number') {
+            if (event.currentTarget.contains(next)) return
+            const card = event.currentTarget.closest('li, [class*="addCard"]')
+            if (card !== null && card.contains(next)) return
+          }
+          onCommit()
+        },
       },
       h('input', {
         type: revealed ? 'text' : 'password',
@@ -518,7 +571,6 @@ window.__ModuleLoader__.load({
             onCancel()
           }
         },
-        onBlur: () => { onCommit() },
       }),
       canReveal ? h('button', {
         type: 'button',
@@ -565,6 +617,11 @@ window.__ModuleLoader__.load({
       const [editing, setEditing] = useState(null)
       /** Guards against a blur commit racing an Enter commit. */
       const committing = useRef(false)
+      /** Ordering for polls versus mutations: only the latest view may be applied. */
+      const pollEpoch = useRef(0)
+      const busyRef = useRef(false)
+      /** Rerender when the locale service announces a language change. */
+      const [, setLocaleRevision] = useState(0)
       const errorId = `apiplus-error-${route === '' ? 'x' : route}`
 
       useEffect(() => {
@@ -577,12 +634,26 @@ window.__ModuleLoader__.load({
         })
       }, [route])
 
+      useEffect(() => {
+        const locale = ctxRef.current?.locale
+        if (typeof locale?.subscribe !== 'function') return undefined
+        return locale.subscribe(() => { setLocaleRevision((revision) => revision + 1) })
+      }, [])
+
       const load = useCallback(async () => {
         if (route.length === 0) return
+        const epoch = pollEpoch.current
         const result = await request(`/state?route=${encodeURIComponent(route)}`)
-        if (result.ok) setPool(result.value ?? null)
-        else if (result.error !== 'network') setError(result.error)
-      }, [route])
+        // A poll that started before a mutation, or while one is running, must
+        // not overwrite the newer pool state.
+        if (epoch !== pollEpoch.current || busyRef.current) return
+        if (result.ok) {
+          setError(null)
+          setPool(result.value ?? null)
+        } else {
+          setError(result.error === 'network' ? t('failed') : hostError(result.error, t))
+        }
+      }, [route, t])
 
       useEffect(() => {
         if (!open || route.length === 0) return undefined
@@ -602,15 +673,20 @@ window.__ModuleLoader__.load({
       }, [open, route, load])
 
       const send = useCallback(async (body) => {
+        pollEpoch.current += 1
+        busyRef.current = true
         setBusy(true)
         setError(null)
         const result = await request('/keys', { method: 'POST', body: JSON.stringify(body) })
+        busyRef.current = false
         setBusy(false)
         if (!result.ok) {
-          setError(result.error === 'network' ? t('failed') : result.error)
+          setError(result.error === 'network' ? t('failed') : hostError(result.error, t))
           return false
         }
         setPool(result.value ?? null)
+        // Any poll that began before or during this mutation is now stale.
+        pollEpoch.current += 1
         return true
       }, [t])
 
@@ -653,6 +729,18 @@ window.__ModuleLoader__.load({
       // none can serve), which also keeps a spent key 1 visible as a marked row.
       const extras = keys.filter((entry) => entry.inField !== true && entry.state !== 'active')
       const atLimit = keys.length >= (pool?.maxKeys ?? 20)
+
+      useEffect(() => {
+        if (typeof editing !== 'string' || editing.length === 0) return
+        if (extras.some((entry) => entry.ref === editing)) return
+        // The key being replaced left the list (adopted, rotated, or removed in
+        // another window). Drop the orphaned editor so Add becomes reachable again.
+        committing.current = false
+        setEditing(null)
+        setDraft('')
+        setRevealed(false)
+        setError(null)
+      }, [editing, extras])
 
       const body = []
       // The card's own field has no room for a tag, so the state of the key it is
@@ -754,9 +842,12 @@ window.__ModuleLoader__.load({
       } else {
         // The Host reports a pool-wide problem, such as every key being spent, and
         // what the last manual check achieved. Either alone is worth a line.
-        const base = typeof pool?.error === 'string' && pool.error.length > 0
-          ? t(pool.error === 'every key is exhausted' ? 'allExhausted' : 'failed')
-          : ''
+        const problem = typeof pool?.error === 'string' ? pool.error : ''
+        const base = problem === 'every key is exhausted'
+          ? t('allExhausted')
+          : problem.startsWith('could not write credential')
+            ? t('writeFailed')
+            : problem.length > 0 ? t('failed') : ''
         const text = [base, probeNote(pool, t)].filter((part) => part.length > 0).join(' ')
         if (text.length > 0) body.push(h('p', { key: 'poolError', id: errorId, style: errorStyle }, text))
       }
@@ -774,7 +865,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         ctxRef = { current: ctx }
         try {
