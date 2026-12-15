@@ -29,9 +29,11 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const PLUGIN_FILE = 'C:\\Misc\\ApiPLUS\\index.js'
-const PLUGIN_URL = 'file:///C:/Misc/ApiPLUS/index.js'
+// Resolved from this file so a clone runs anywhere, not only at the author's path.
+const PLUGIN_FILE = fileURLToPath(new URL('../index.js', import.meta.url))
+const PLUGIN_URL = new URL('../index.js', import.meta.url).href
 
 /** Key 1 is the value the provider field holds when the call starts. */
 const KEY_ONE = 'sk-first-key-0001'

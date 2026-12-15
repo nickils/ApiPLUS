@@ -171,7 +171,7 @@ async function boot(name, initial, pool, options) {
   mkdirSync(join(dir, 'api-plus'), { recursive: true })
   writeFileSync(join(dir, 'api-plus', 'state.json'), JSON.stringify({ version: 1, providers: { google: pool } }, null, 2))
   const env = makeContext(initial, pool, options)
-  const { apply } = await import(`file:///C:/Misc/ApiPLUS/index.js?${name}`)
+  const { apply } = await import(`${new URL('../index.js', import.meta.url).href}?${name}`)
   apply(env.ctx)
   const stored = () => JSON.parse(readFileSync(join(dir, 'api-plus', 'state.json'), 'utf8')).providers.google
   /** Read the payload exactly as the settings card does. */

@@ -18,7 +18,7 @@
  * revealed yet.
  */
 window.__ModuleLoader__.load({
-  id: '@local/api-plus',
+  id: 'dsh-apiplus',
   factory(require) {
     const React = require('react')
     const h = React.createElement

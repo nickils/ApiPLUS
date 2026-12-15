@@ -1,14 +1,41 @@
 {
-  "name": "@local/api-plus",
+  "name": "dsh-apiplus",
   "version": "0.4.0",
-  "private": true,
+  "manifestVersion": 1,
   "type": "module",
-  "description": "ApiPLUS - multiple API keys per provider: automatic failover, quota-window recovery, and the key list in the provider card.",
+  "icon": "./icon.svg",
+  "description": "Multiple API keys per provider in DeepSeek Harness, with automatic failover, quota-window recovery and the key list inside the provider card.",
+  "license": "MIT",
+  "author": {
+    "name": "nickils",
+    "url": "https://github.com/nickils"
+  },
+  "homepage": "https://github.com/nickils/ApiPLUS#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nickils/ApiPLUS.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nickils/ApiPLUS/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "api-key",
+    "api-keys",
+    "key-rotation",
+    "failover",
+    "rate-limit",
+    "provider"
+  ],
+  "main": "./index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -16,7 +43,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "dsh": "^0.3.0-rc.1"
@@ -25,16 +53,12 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
-    "compatibility": {
-      "dshReleases": {
-        "0.3.0-rc.1": "compatible"
-      }
-    },
     "client": {
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings-models"
+        "@deepseek-ai/dsh-client-ui-settings-models",
+        "@deepseek-ai/dsh-client-ui-primitives"
       ]
     }
   }

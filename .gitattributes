@@ -1,0 +1,4 @@
+# Keep source files LF in the repository and in the npm tarball, whatever the
+# checkout platform does to the working tree.
+* text=auto eol=lf
+*.svg text
