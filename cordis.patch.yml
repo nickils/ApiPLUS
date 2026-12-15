@@ -1,0 +1,4 @@
+- insert:
+    - id: api-plus
+      name: '@local/api-plus'
+      config: {}
