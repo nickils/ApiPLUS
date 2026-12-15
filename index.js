@@ -359,8 +359,6 @@ class ApiPlusRuntime {
     this.probeCalls = new WeakSet()
     /** Calls this plugin replays itself; the listener must pass them straight through. */
     this.selfCalls = new WeakSet()
-    /** How many replays are open; a replay never nests inside another. */
-    this.replayDepth = 0
     this.lastManualRefreshAt = 0
     this.file = join(profileDirectory(), PLUGIN_ID, 'state.json')
     this.logger = ctx.logger
@@ -731,18 +729,16 @@ class ApiPlusRuntime {
   async *streamAgain(options) {
     const llm = this.llm
     if (llm === undefined) return
-    // One replay at a time. A replay is a fresh dispatch, so if the registry
-    // ever hands the listener a different options object than the one passed in,
-    // the marker above would not match - and without this line that would be an
-    // endless chain of retries. Degrading to an empty stream is the safe end.
-    if (this.replayDepth > 0) return
-    this.replayDepth += 1
+    // Re-entrancy is tracked per call, keyed by the options object: two
+    // concurrent requests may each need a replay, so a process-global depth
+    // would starve the second one into an empty stream. Marking the same object
+    // still makes an accidental nest of one call terminate here.
+    if (this.selfCalls.has(options)) return
     this.selfCalls.add(options)
     try {
       yield* llm.stream(options)
     } finally {
       this.selfCalls.delete(options)
-      this.replayDepth -= 1
     }
   }
 
@@ -961,6 +957,17 @@ class ApiPlusRuntime {
             outcome = await this.tinyRequest(route, model, controller.signal)
           } finally {
             clearTimeout(timer)
+            // A probe must never let a live request run on the key it is only
+            // testing: put the serving key back as soon as the test call ends,
+            // so the candidate is in the reference only for that one request.
+            if (previous !== undefined) {
+              try {
+                await credentials.set(target, previous)
+                lastWritten = previousIndex
+              } catch {
+                // The reference already held this value; nothing to undo.
+              }
+            }
           }
           // 1. Served: the endpoint answered, so this key works.
           if (outcome?.accepted === true) {
@@ -996,6 +1003,14 @@ class ApiPlusRuntime {
         if (rejected === undefined && (served || accepted !== undefined)) {
           const how = served ? 'served' : 'accepted'
           adopt(index, how)
+          // The per-call restore above put the previous key back; the adopted
+          // key is the one live requests now resolve, so it must own the field.
+          try {
+            await credentials.set(target, value)
+            lastWritten = index
+          } catch {
+            // A write failure leaves the old value; the state still says active.
+          }
           return finish({ checked, model: models[0], reason: 'recovered', how, recovered: index })
         }
         // A key set aside as broke that now answers with a quota wall was never
@@ -1512,7 +1527,10 @@ async function* withFailover(runtime, options, next) {
       return
     }
     const rotated = await runtime.advance(route, inFlightRef, retire).catch(() => false)
-    if (!rotated) {
+    // No key left to switch to, or no attempt left to spend on it: surface the
+    // refusal. Ending here without a terminal chunk would hand the consumer an
+    // empty turn, which the harness renders as an empty answer with no error.
+    if (!rotated || attempt + 1 >= attempts) {
       for (const held of buffer) yield held
       yield terminal
       return

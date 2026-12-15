@@ -74,9 +74,7 @@ dsh plugin --profile web add github:nickils/ApiPLUS
 
 ## Screenshots
 
-![The key list under a provider card](docs/card-pool.png)
-
-![A Refresh now result](docs/probe-result.png)
+![A provider card in Settings > Models, with the Add another key and Refresh now controls](docs/card-pool.png)
 
 ## How it works
 
