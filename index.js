@@ -360,6 +360,8 @@ class ApiPlusRuntime {
     /** Calls this plugin replays itself; the listener must pass them straight through. */
     this.selfCalls = new WeakSet()
     this.lastManualRefreshAt = 0
+    /** Live model requests per route, so a second one can take its own key. */
+    this.inFlight = new Map()
     this.file = join(profileDirectory(), PLUGIN_ID, 'state.json')
     this.logger = ctx.logger
   }
@@ -602,10 +604,20 @@ class ApiPlusRuntime {
    */
   async activate(route) {
     const pool = this.poolOf(route)
+    if (pool === undefined) return -1
+    return this.activateIndex(route, this.candidateIndexOf(pool))
+  }
+
+  /**
+   * Make the credential reference the adapter reads hold one chosen key.
+   * @param route - provider route id.
+   * @param index - position in the pool, or -1 to leave the reference alone.
+   * @returns the index now active, or -1 when nothing could be written.
+   */
+  async activateIndex(route, index) {
+    const pool = this.poolOf(route)
     const credentials = this.credentials
-    if (pool === undefined || credentials === undefined) return -1
-    const index = this.candidateIndexOf(pool)
-    if (index < 0) return -1
+    if (pool === undefined || credentials === undefined || index < 0) return -1
     // Serving a key other than the one already in the provider field would
     // overwrite it, so the field's own key is preserved first.
     if (index > 0) await this.detachPrimary(route, pool)
@@ -637,6 +649,48 @@ class ApiPlusRuntime {
       this.logger?.warn?.(`${PLUGIN_ID}: could not store the active key for "${route}" (${error?.code ?? 'write failed'})`)
       return -1
     }
+  }
+
+  /** Note that one model request for this route has started streaming. */
+  requestStarted(route) {
+    this.inFlight.set(route, (this.inFlight.get(route) ?? 0) + 1)
+  }
+
+  /** Note that one model request for this route has finished. */
+  requestEnded(route) {
+    const remaining = (this.inFlight.get(route) ?? 1) - 1
+    if (remaining > 0) this.inFlight.set(route, remaining)
+    else this.inFlight.delete(route)
+  }
+
+  /**
+   * Which key should serve the request that is starting now.
+   *
+   * The first request on a route uses the key already in the reference. While
+   * another request on the same route is still streaming, the next usable key
+   * that is not the serving one takes over, so two agents of one provider do not
+   * spend the same credential - and one rate limit does not stop both. Only a key
+   * that is still `ready` is offered: an exhausted one has already been refused.
+   * @param route - provider route id.
+   * @returns the reference written for this request, or undefined to keep the current one.
+   */
+  async assignKeyFor(route) {
+    const pool = this.poolOf(route)
+    if (pool === undefined || pool.keys.length < 2) return undefined
+    // One request in flight is this one; a higher count means another is busy.
+    if ((this.inFlight.get(route) ?? 0) < 2) return undefined
+    const active = this.activeIndexOf(pool)
+    if (active < 0) return undefined
+    for (let step = 1; step < pool.keys.length; step += 1) {
+      const index = (active + step) % pool.keys.length
+      if (pool.keys[index].state !== 'ready') continue
+      const written = await this.activateIndex(route, index)
+      if (written >= 0) {
+        this.logger?.debug?.(`${PLUGIN_ID}: "${route}" is busy, key ${written + 1} serves this request`)
+        return pool.keys[written].ref
+      }
+    }
+    return undefined
   }
 
   /**
@@ -1454,6 +1508,27 @@ async function* withFailover(runtime, options, next) {
     yield* next()
     return
   }
+  // A second agent on the same provider takes its own key when the pool has one
+  // to spare, so two busy conversations cannot spend the same credential.
+  runtime.requestStarted(route)
+  let served
+  try {
+    served = await runtime.assignKeyFor(route)
+  } catch {
+    served = undefined
+  }
+  try {
+    yield* failoverAttempts(runtime, route, options, next, served)
+  } finally {
+    runtime.requestEnded(route)
+  }
+}
+
+/**
+ * The attempt loop of one managed model call.
+ * @param served - the reference this request was given, when it is not the active one.
+ */
+async function* failoverAttempts(runtime, route, options, next, served) {
   // At most one retry: one switch is enough to prove the failure was not a single
   // bad secret, and walking the whole pool turns one limit into a dead pool.
   const attempts = Math.min(2, runtime.pools.get(route)?.keys.length ?? 0)
@@ -1468,7 +1543,10 @@ async function* withFailover(runtime, options, next) {
       return
     }
     const index = runtime.activeIndexOf(pool)
-    const inFlightRef = index >= 0 ? pool.keys[index].ref : undefined
+    const currentRef = index >= 0 ? pool.keys[index].ref : undefined
+    // The first attempt uses the key this request was assigned; a retry uses
+    // whatever the switch has just activated.
+    const inFlightRef = attempt === 0 && served !== undefined ? served : currentRef
     // Chunks that carry no model output (usage, block starts, empty block ends)
     // are held back until the first real delta. A rate-limit response can arrive
     // after those, and discarding them is what lets the request move to another

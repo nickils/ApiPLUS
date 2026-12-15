@@ -32,6 +32,10 @@ dsh plugin --profile web add github:nickils/ApiPLUS
    takes over, and the request is retried transparently, as long as no output had been shown yet. At
    most one switch is made per request.
 
+   While a request is still streaming, a **second request for the same provider takes the next ready
+   key**, so two busy agents do not spend the same credential and one key's per-minute window does not
+   stop both conversations. The card follows whichever key the running request was given.
+
 3. A **quota wall rotates** - per minute, per day, per model, or `Resource has been exhausted`. These
    are counted per key (per project), so another key usually has room right now; that is what the pool
    is for. Validation errors (a request that is too large, an unsupported option, a region or content
@@ -148,8 +152,9 @@ anywhere.
   shown rather than replaying a partial answer.
 - Only one switch is attempted per request, so a pool of badly configured keys reports the provider's
   error instead of walking the whole list.
-- Concurrent requests share one active key. A request that starts while a rotation is happening may
-  still use the previous key; it is retried on the next one when that key refuses.
+- Requests that start together may still share a key: the second is assigned another one only as long
+  as a key is ready to take, and two requests starting in the same millisecond can read the same
+  reference before either switch lands.
 - The card is keyed to the `llm-pi-ai` adapter, which serves Custom (OpenAI-compatible) providers. A
   provider served by another adapter is not managed by this plugin.
 - Requires DSH `^0.3.0-rc.1` (0.3.0 release candidates).

@@ -573,5 +573,49 @@ const twoKeys = {
   check('a spent balance retires the key as broke', payload.keys.length === 1 && payload.keys[0].state === 'exhausted' && payload.keys[0].reason === 'money', JSON.stringify(payload.keys))
 }
 
+// 17. Two agents on one provider: while the first request is still streaming,
+// the second one is given a different key, so one conversation cannot spend the
+// credential the other is already using.
+{
+  const k1 = 'AIza-busy-first'
+  const k2 = 'AIza-busy-second'
+  /** Released once both requests are inside the provider stub. */
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  /** The field value each request started with, in start order. */
+  const seen = []
+  const stream = async function* (_request, values) {
+    seen.push(values.get(FIELD))
+    await gate
+    yield { type: 'text-delta', text: 'ok' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const env = await boot('concurrent', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k1, APIPLUS_GOOGLE_K2: k2 }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'ready', addedAt: 2 },
+    ],
+    hasFieldKey: false,
+    fieldKeyRef: 'APIPLUS_GOOGLE_K1',
+  }, { stream })
+  const llm = env.ctx.get('llm')
+  const first = llm.stream({ provider: 'google', model: 'gemini-test' })[Symbol.asyncIterator]()
+  const firstPending = first.next()
+  // Let the first request reach the provider stub and hold it there.
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const second = llm.stream({ provider: 'google', model: 'gemini-test' })[Symbol.asyncIterator]()
+  const secondPending = second.next()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const during = env.values.get(FIELD)
+  release()
+  await firstPending
+  await secondPending
+  check('both requests reached the provider', seen.length === 2, JSON.stringify(seen))
+  check('the first request keeps the key it started with', seen[0] === k1, JSON.stringify(seen))
+  check('a second agent on the same provider is given another key', seen[1] === k2, JSON.stringify(seen))
+  check('the reference holds the second request key while it runs', during === k2, during)
+  check('the pool shows the key that is being used', env.stored().keys.find((key) => key.state === 'active')?.ref === 'APIPLUS_GOOGLE_K2', JSON.stringify(env.stored().keys))
+}
+
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
 process.exitCode = failures === 0 ? 0 : 1
