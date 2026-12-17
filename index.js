@@ -465,6 +465,8 @@ class ApiPlusRuntime {
     this.selfCalls = new WeakSet()
     /** Per-route clock for coalescing rapid Refresh presses. */
     this.lastManualRefreshAt = new Map()
+    /** Routes already warned about a missing settings namespace. */
+    this.warnedRefs = new Set()
     /** Live model requests per route, so a second one can take its own key. */
     this.inFlight = new Map()
     this.file = join(profileDirectory(), PLUGIN_ID, 'state.json')
@@ -568,11 +570,20 @@ class ApiPlusRuntime {
     const settings = this.settings
     if (entry !== undefined && settings !== undefined) {
       try {
+        let namespaceSeen = false
         for (const descriptor of settings.describe()) {
           if (descriptor.ns !== entry.settingsNs) continue
+          namespaceSeen = true
           const profile = atPath(descriptor.value, entry.settingsPath)
           const named = profile?.apiKeyEnv
           if (legalRef(named)) return named
+        }
+        // No descriptor carries this provider's namespace - it is dormant or its
+        // settings entry is not live. The conventional name is a guess then, so say
+        // so once instead of silently writing a reference the adapter never reads.
+        if (!namespaceSeen && !this.warnedRefs.has(route)) {
+          this.warnedRefs.add(route)
+          this.logger?.warn?.(`${PLUGIN_ID}: no live settings entry for "${route}"; falling back to ${derivedRef(route)}`)
         }
       } catch {
         // Fall through to the conventional name.
@@ -624,7 +635,13 @@ class ApiPlusRuntime {
     const credentials = this.credentials
     if (credentials === undefined) return false
     const value = await this.valueOf(primary)
-    if (value === undefined) return false
+    if (value === undefined) {
+      // Nothing is stored at the field reference, so there is nothing to lose:
+      // the entry is merely stale. Refusing here would block every switch and
+      // drain the healthy part of the pool.
+      this.markKey(route, pool.keys.indexOf(primary), 'missing')
+      return true
+    }
     const ref = this.freshRef(route, pool)
     if (ref === undefined) return false
     try {
@@ -666,8 +683,13 @@ class ApiPlusRuntime {
   async fieldKeyIndex(route, pool) {
     if (pool === undefined || pool.keys.length === 0) return -1
     const active = this.activeIndexOf(pool)
-    if (active >= 0) return active
     const fieldValue = await this.valueOf({ ref: this.targetRef(route) })
+    // The Models page writes the field too, so an active entry counts only while
+    // the field still holds that entry's value.
+    if (active >= 0) {
+      if (fieldValue !== undefined && await this.valueOf(pool.keys[active]) === fieldValue) return active
+      if (fieldValue === undefined) return -1
+    }
     const recorded = pool.fieldKeyRef
     if (typeof recorded === 'string') {
       const index = pool.keys.findIndex((key) => key.ref === recorded)
@@ -1145,6 +1167,17 @@ class ApiPlusRuntime {
       }
       const previousIndex = this.activeIndexOf(pool)
       const previous = await this.valueOf(pool.keys[previousIndex] ?? {})
+      /**
+       * What the provider field held when the pass began. The field is the user's
+       * own slot - the Models page writes it too - so a value that belongs to no
+       * pool key (a key just applied there) must be put back verbatim instead of
+       * being replaced by the pool's active key.
+       */
+      const fieldBefore = await this.valueOf({ ref: target })
+      /** The value every candidate write is undone with. */
+      const restore = fieldBefore ?? previous
+      /** The pool key that value belongs to, or -1 for the user's own value. */
+      const restoreIndex = restore === undefined ? -1 : restore === previous ? previousIndex : -1
       let checked = 0
       /** The key whose value the field holds when nothing is adopted. */
       let lastWritten = -1
@@ -1196,10 +1229,10 @@ class ApiPlusRuntime {
             // A probe must never let a live request run on the key it is only
             // testing: put the serving key back as soon as the test call ends,
             // so the candidate is in the reference only for that one request.
-            if (previous !== undefined) {
+            if (restore !== undefined) {
               try {
-                await credentials.set(target, previous)
-                lastWritten = previousIndex
+                await credentials.set(target, restore)
+                lastWritten = restoreIndex
               } catch {
                 // The reference already held this value; nothing to undo.
               }
@@ -1301,14 +1334,19 @@ class ApiPlusRuntime {
           recovered: recoveredIndex,
         })
       }
-      // Nothing recovered: put the working key back, so probes never break a live route.
-      if (previous !== undefined) {
+      // Nothing recovered: put the field back exactly as the pass found it. It is
+      // the user's own slot, so a value that belongs to no pool key (a key just
+      // applied in the Models page) must not be replaced by the pool's active key.
+      if (restore !== undefined) {
         try {
-          await credentials.set(target, previous)
-          lastWritten = previousIndex
+          await credentials.set(target, restore)
+          lastWritten = restoreIndex
         } catch {
-          // The active key was already in the reference; nothing to restore.
+          // The field already held this value; nothing to restore.
         }
+      } else if (fieldBefore === undefined) {
+        // The field was empty before the pass: never leave a tested candidate there.
+        try { await credentials.unset(target) } catch {}
       }
       // The field must never keep a retired key while another one can serve: a
       // pass that retired the key it was showing hands the field to the next one.
@@ -1798,7 +1836,14 @@ async function* failoverAttempts(runtime, route, options, next, served) {
     const usedIndex = await runtime.fieldRefIndexOf(route, pool)
     const inFlightRef = usedIndex >= 0
       ? pool.keys[usedIndex].ref
-      : attempt === 0 && served !== undefined ? served : currentRef
+      : attempt === 0 && served !== undefined ? served : undefined
+    /**
+     * Whether the attempt can be charged to a key of this pool at all. The field
+     * is the user's slot, so it may hold a secret the pool does not own (a key
+     * just applied in the Models page, or a stale entry): retiring a pool key for
+     * that failure would blame a credential the provider never saw.
+     */
+    const attributable = inFlightRef !== undefined
     // Chunks that carry no model output (usage, block starts, empty block ends)
     // are held back until the first real delta. A rate-limit response can arrive
     // after those, and discarding them is what lets the request move to another
@@ -1855,6 +1900,19 @@ async function* failoverAttempts(runtime, route, options, next, served) {
       for (const held of buffer) yield held
       yield terminal
       return
+    }
+    if (!attributable) {
+      // The provider refused a secret this pool does not own. Retire nothing:
+      // put a key the pool does own back into the field, and spend a retry on it
+      // when one is left. The reclaim alone heals the next request.
+      const reclaimed = await runtime.activate(route).catch(() => -1)
+      if (reclaimed < 0 || attempt + 1 >= attempts) {
+        for (const held of buffer) yield held
+        yield terminal
+        return
+      }
+      lastTerminal = terminal
+      continue
     }
     const rotated = await runtime.advance(route, inFlightRef, retire).catch(() => false)
     // No key left to switch to, or no attempt left to spend on it: surface the

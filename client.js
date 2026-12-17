@@ -137,7 +137,8 @@ window.__ModuleLoader__.load({
     /** Show a host refusal in the reader's language when it is a known one. */
     function hostError(message, t) {
       if (typeof message !== 'string') return t('failed')
-      const key = HOST_ERRORS[message]
+      // Own keys only: a message such as "constructor" must not resolve a prototype.
+      const key = Object.hasOwn(HOST_ERRORS, message) ? HOST_ERRORS[message] : undefined
       if (key !== undefined) return t(key)
       if (message.startsWith('the API key ')) {
         if (message.includes('blank')) return t('blank')
@@ -605,7 +606,8 @@ window.__ModuleLoader__.load({
       const dict = COPY[detectLanguage(ctxRef.current)]
       const t = useCallback((key) => dict[key] ?? COPY.en[key] ?? key, [dict])
       const rootRef = useRef(null)
-      const [open, setOpen] = useState(true)
+      // A closed card must not paint its controls: the first followCard tick opens it.
+      const [open, setOpen] = useState(false)
       const [host, setHost] = useState(null)
       const [templates, setTemplates] = useState(templateCache.value)
       const [pool, setPool] = useState(null)
@@ -622,7 +624,13 @@ window.__ModuleLoader__.load({
       const busyRef = useRef(false)
       /** Rerender when the locale service announces a language change. */
       const [, setLocaleRevision] = useState(0)
-      const errorId = `apiplus-error-${route === '' ? 'x' : route}`
+      /** Which call produced the visible error: a poll must not erase a refusal. */
+      const errorSource = useRef(null)
+      /** The live editing state, so a card close can flush a valid draft. */
+      const pending = useRef({ editing: null, draft: '', text: null })
+      /** One id per mounted seat: the same route can be dispatched twice. */
+      const instance = useRef(`i${Math.random().toString(36).slice(2, 8)}`)
+      const errorId = `apiplus-error-${route === '' ? 'x' : route}-${instance.current}`
 
       useEffect(() => {
         const root = rootRef.current
@@ -648,9 +656,15 @@ window.__ModuleLoader__.load({
         // not overwrite the newer pool state.
         if (epoch !== pollEpoch.current || busyRef.current) return
         if (result.ok) {
-          setError(null)
+          // Only a poll's own error is cleared by a later poll: a refusal of the
+          // key the user is typing must stay on screen.
+          if (errorSource.current === 'load') {
+            errorSource.current = null
+            setError(null)
+          }
           setPool(result.value ?? null)
         } else {
+          errorSource.current = 'load'
           setError(result.error === 'network' ? t('failed') : hostError(result.error, t))
         }
       }, [route, t])
@@ -681,9 +695,11 @@ window.__ModuleLoader__.load({
         busyRef.current = false
         setBusy(false)
         if (!result.ok) {
+          errorSource.current = 'action'
           setError(result.error === 'network' ? t('failed') : hostError(result.error, t))
           return false
         }
+        errorSource.current = null
         setPool(result.value ?? null)
         // Any poll that began before or during this mutation is now stale.
         pollEpoch.current += 1
@@ -730,17 +746,41 @@ window.__ModuleLoader__.load({
       const extras = keys.filter((entry) => entry.inField !== true && entry.state !== 'active')
       const atLimit = keys.length >= (pool?.maxKeys ?? 20)
 
+      // The draft and the text function are needed by the unmount flush, which runs
+      // after the last render.
+      pending.current = { editing, draft, text: t }
+
       useEffect(() => {
         if (typeof editing !== 'string' || editing.length === 0) return
-        if (extras.some((entry) => entry.ref === editing)) return
-        // The key being replaced left the list (adopted, rotated, or removed in
-        // another window). Drop the orphaned editor so Add becomes reachable again.
+        // A key that merely became the serving or field key is still being edited:
+        // only an entry that left the pool entirely closes the editor.
+        if (keys.some((entry) => entry.ref === editing)) return
         committing.current = false
         setEditing(null)
         setDraft('')
         setRevealed(false)
         setError(null)
-      }, [editing, extras])
+      }, [editing, keys])
+
+      /**
+       * The card can be closed (its own Apply or Cancel) while a key is typed here.
+       * Nothing else would save it, so a valid non-empty draft is committed as the
+       * seat unmounts; Escape already cleared it for a user who meant to discard.
+       */
+      useEffect(() => () => {
+        const state = pending.current
+        if (state.editing === null || committing.current || busyRef.current) return
+        const value = state.draft.trim()
+        if (value.length === 0 || draftFailure(state.draft, state.text) !== undefined) return
+        committing.current = true
+        const replacing = typeof state.editing === 'string' && state.editing.length > 0
+        void request('/keys', {
+          method: 'POST',
+          body: JSON.stringify(replacing
+            ? { action: 'replace', route, ref: state.editing, key: value }
+            : { action: 'add', route, key: value }),
+        })
+      }, [route])
 
       const body = []
       // The card's own field has no room for a tag, so the state of the key it is
@@ -756,24 +796,9 @@ window.__ModuleLoader__.load({
           }, fieldLabel)))
       }
       for (const entry of extras) {
-        if (typeof editing === 'string' && editing === entry.ref) {
-          body.push(h(KeyInputRow, {
-            key: entry.ref,
-            templates,
-            t,
-            value: draft,
-            placeholder: t('replacePlaceholder'),
-            busy,
-            revealed,
-            invalid: error !== null,
-            errorId,
-            onChange: setDraft,
-            onReveal: () => { setRevealed((current) => !current) },
-            onCommit: () => { void commit() },
-            onCancel: cancel,
-          }))
-          continue
-        }
+        // The editor is rendered once, below: the entry being replaced may stop
+        // being an extra row (it became the serving or field key) while it is open.
+        if (typeof editing === 'string' && editing === entry.ref) continue
         body.push(h(KeyRow, {
           key: entry.ref,
           entry,
@@ -791,18 +816,20 @@ window.__ModuleLoader__.load({
         }))
       }
 
-      // Adding uses the same field, opened below the list.
-      if (editing === '') {
+      const editingEntry = typeof editing === 'string' && editing.length > 0
+        ? keys.find((entry) => entry.ref === editing)
+        : undefined
+      if (editing !== null && (editing === '' || editingEntry !== undefined)) {
         body.push(h(KeyInputRow, {
-          key: 'new',
+          key: editingEntry === undefined ? 'new' : editingEntry.ref,
           templates,
           t,
           value: draft,
-          placeholder: t('addPlaceholder'),
+          placeholder: t(editing === '' ? 'addPlaceholder' : 'replacePlaceholder'),
           busy,
           revealed,
           invalid: error !== null,
-          errorId,
+          errorId: error === null ? undefined : errorId,
           onChange: setDraft,
           onReveal: () => { setRevealed((current) => !current) },
           onCommit: () => { void commit() },

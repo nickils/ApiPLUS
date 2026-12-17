@@ -144,11 +144,12 @@ telemetry endpoint, and no API key of its own.
 | `icon.svg` | Plugin icon |
 | `test/harness.mjs` | Behaviour suite: drives the real host module and reads the card's payload |
 | `test/providers.mjs` | Cross-provider failure corpus (60 cases over 14 providers) |
+| `test/contract.mjs` | Contract suite: the runtime shapes DSH actually hands the plugin (undefined resolve, frozen requests, aborted finishes) |
 | `test/debug.mjs` | Manual probe against a live provider profile |
 
-Both suites run on plain Node with no dependencies: `node test/harness.mjs` and
-`node test/providers.mjs`. They resolve `index.js` relative to the test file, so a clone runs
-anywhere.
+All three suites run on plain Node with no dependencies: `node test/harness.mjs`,
+`node test/providers.mjs` and `node test/contract.mjs`. They resolve `index.js` relative to the
+test file, so a clone runs anywhere.
 
 ## Limitations
 
@@ -162,14 +163,23 @@ anywhere.
 - While a probe tests one key it briefly writes it into the provider's own credential field. A
   request that resolves the credential in that window can fail once on the tested key; it is then
   replayed on the active key. Background sweeps only visit exhausted keys.
+- A key typed into an extra-key row is saved when the card closes, whether it was closed with
+  **Apply** or **Cancel**: the row is not the card's own field, and nothing else would store it.
+  Press **Escape** in the row to discard the draft deliberately.
+- The provider's field belongs to the user as much as to this plugin: if it holds a secret no pool
+  entry owns (a key just applied in **Settings > Models**), a failure of that secret is never
+  charged to a pool key, and the next request puts a pool key back into the field.
+- A provider whose settings entry is not live has no readable `apiKeyEnv`, so the plugin falls back
+  to the conventional `<ROUTE>_API_KEY` name and logs a warning when that happens.
 - The card is keyed to the `llm-pi-ai` adapter, which serves Custom (OpenAI-compatible) providers. A
   provider served by another adapter is not managed by this plugin.
-- Requires DSH `^0.3.0-rc.2`; tested on DSH 0.3.0-rc.2.
+- Requires DSH `^0.3.0-rc.2`; verified on DSH 0.3.0-rc.2 and 0.3.0-rc.3.
 
 ## Contributing
 
-Issues and pull requests are welcome at <https://github.com/nickils/ApiPLUS>. Both test suites are
-dependency-free, so `node test/harness.mjs` and `node test/providers.mjs` are the whole test story.
+Issues and pull requests are welcome at <https://github.com/nickils/ApiPLUS>. All three test suites
+are dependency-free, so `node test/harness.mjs`, `node test/providers.mjs` and
+`node test/contract.mjs` are the whole test story.
 
 ## License
 

@@ -506,7 +506,12 @@ const twoKeys = {
   check('a rejection outranks the wall another model answered', seen.join(',') === 'gemini-a,gemini-b,gemini-a,gemini-b', JSON.stringify(seen))
   check('a rejected pass adopts nothing', probe?.how === undefined && probe?.recovered === undefined && payload.keys.every((key) => key.state !== 'active'), JSON.stringify(probe))
   check('the rejected key stays set aside with its reason', byRef.get('APIPLUS_GOOGLE_K1')?.state === 'exhausted' && byRef.get('APIPLUS_GOOGLE_K1')?.reason === 'key', JSON.stringify(payload.keys))
-  check('the rejected key is still a row in the card', rowsOf(payload).some((row) => row.ref === 'APIPLUS_GOOGLE_K1'), JSON.stringify(rowsOf(payload)))
+// The field is the user's own slot: a pass restores whatever it held, so a
+// rejected key is visible either as the field's key or as a row - never gone.
+check('the rejected key is still shown in the card',
+  byRef.get('APIPLUS_GOOGLE_K1')?.inField === true
+    || rowsOf(payload).some((row) => row.ref === 'APIPLUS_GOOGLE_K1'),
+  JSON.stringify(payload.keys))
 }
 
 // 12. The stream dies with no provider status: nothing was proven, so nothing is
@@ -994,6 +999,96 @@ const twoKeys = {
   check('a wrong method sends Allow on its 405', wrongMethod.status === 405 && wrongMethod.headers.allow === 'GET', JSON.stringify(wrongMethod))
   const badRoute = await env.http({ path: '/api-plus/state?route=__proto__', method: 'GET' })
   check('an unsafe route is a 400, not a fabricated view', badRoute.status === 400, JSON.stringify(badRoute))
+}
+
+// 30. The pool lists a key for the provider field, but the store no longer holds
+// it. That must not block the switch: the stale entry is marked and a healthy
+// key takes over.
+{
+  const env = await boot('missing-field-key', {
+    APIPLUS_GOOGLE_K1: 'sk-one',
+    APIPLUS_GOOGLE_K2: 'sk-two',
+  }, {
+    keys: [
+      { ref: FIELD, state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'ready', addedAt: 2 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'ready', addedAt: 3 },
+    ],
+    hasFieldKey: true,
+  }, {
+    // The field's own reference is empty, so the adapter reports a missing
+    // credential; every pool key serves.
+    stream: (_request, values) => (values.get(FIELD) === undefined
+      ? (async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MISSING_CREDENTIAL', message: 'no credential' } } }
+      })()
+      : acceptedProbe()),
+  })
+  const chunks = []
+  for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) chunks.push(chunk)
+  const pool = env.stored()
+  check('a key the store lost is marked missing instead of blocking the switch',
+    pool.keys[0]?.state === 'missing', JSON.stringify(pool.keys))
+  check('a healthy key serves the request after the stale entry is dropped',
+    chunks.find((chunk) => chunk.type === 'finish')?.reason?.kind === 'stop'
+      && pool.keys.some((key) => key.state === 'active'),
+    JSON.stringify({ chunks, keys: pool.keys }))
+}
+
+// 31. The provider field holds a secret no pool entry owns (a key just applied in
+// the Models page). The failure belongs to that secret, so no pool key may be
+// retired for it, and the pool must reclaim the field.
+{
+  const seen = []
+  const env = await boot('foreign-field-key', {
+    [FIELD]: 'sk-pasted-dead',
+    APIPLUS_GOOGLE_K1: 'sk-one',
+    APIPLUS_GOOGLE_K2: 'sk-two',
+  }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'ready', addedAt: 2 },
+    ],
+    hasFieldKey: false,
+    fieldKeyRef: 'APIPLUS_GOOGLE_K1',
+  }, {
+    stream: (_request, values) => {
+      const value = values.get(FIELD)
+      seen.push(value)
+      return value === 'sk-two' ? acceptedProbe() : refusedWith(401, KEYDEAD_401)
+    },
+  })
+  const chunks = []
+  for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) chunks.push(chunk)
+  const pool = env.stored()
+  check('a failure of the field\'s own secret retires no pool key before it is tried',
+    pool.keys[0]?.retiredFor !== 'key' || seen.includes('sk-one'),
+    JSON.stringify({ keys: pool.keys, seen }))
+  check('the pool reclaims the provider field after a foreign secret fails',
+    env.values.get(FIELD) !== 'sk-pasted-dead', env.values.get(FIELD))
+}
+
+// 32. Refresh now must leave the user's own field value untouched, even when it
+// belongs to no pool key.
+{
+  const env = await boot('user-field-value', {
+    [FIELD]: 'sk-user-applied',
+    APIPLUS_GOOGLE_K1: 'sk-active',
+    APIPLUS_GOOGLE_K2: 'sk-limited',
+  }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'exhausted', retiredFor: 'limit', exhaustedAt: 0 },
+    ],
+    hasFieldKey: false,
+    fieldKeyRef: 'APIPLUS_GOOGLE_K1',
+  }, {
+    listModels: [{ id: 'gemini-a' }],
+    stream: () => refusedWith(429, RATE),
+  })
+  await env.post({ action: 'refresh', route: 'google' })
+  check('a refresh leaves a key the user applied in the card\'s own field alone',
+    env.values.get(FIELD) === 'sk-user-applied', env.values.get(FIELD))
 }
 
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)

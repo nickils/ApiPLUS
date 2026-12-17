@@ -1,6 +1,6 @@
 {
   "name": "dsh-apiplus",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "type": "module",
   "icon": "./icon.svg",
   "description": "Multiple API keys per provider in DeepSeek Harness, with automatic failover, quota-window recovery and the key list inside the provider card.",
