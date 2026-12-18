@@ -1,7 +1,7 @@
 /**
  * ApiPLUS - multiple API keys per provider, with automatic failover.
  *
- * Design (verified against DSH 0.3.0-rc.2):
+ * Design (verified against DSH 0.3.0-rc.4):
  *  - A provider profile stores an `apiKeyEnv` *reference*, and the pi-ai adapter
  *    resolves that reference through `ctx.credentials` on every request. So the
  *    active key is whatever the credential store holds for that reference; this
@@ -640,6 +640,8 @@ class ApiPlusRuntime {
       // the entry is merely stale. Refusing here would block every switch and
       // drain the healthy part of the pool.
       this.markKey(route, pool.keys.indexOf(primary), 'missing')
+      // No pool entry lives in the provider's own slot any more.
+      if (pool.hasFieldKey === true) pool.hasFieldKey = false
       return true
     }
     const ref = this.freshRef(route, pool)
@@ -846,7 +848,7 @@ class ApiPlusRuntime {
    * spend the same credential - and one rate limit does not stop both. Only a key
    * that is still `ready` is offered: an exhausted one has already been refused.
    * @param route - provider route id.
-   * @returns the reference written for this request, or undefined to keep the current one.
+   * @returns the pool entry written for this request, or undefined to keep the current one.
    */
   async assignKeyFor(route) {
     const pool = this.poolOf(route)
@@ -861,7 +863,9 @@ class ApiPlusRuntime {
       const written = await this.activateIndex(route, index)
       if (written >= 0) {
         this.logger?.debug?.(`${PLUGIN_ID}: "${route}" is busy, key ${written + 1} serves this request`)
-        return pool.keys[written].ref
+        // Return the entry, not its reference: the reference can be renamed by a
+        // later activation while this request is still in flight.
+        return pool.keys[written]
       }
     }
     return undefined
@@ -918,19 +922,21 @@ class ApiPlusRuntime {
   /**
    * Mark the key this request used exhausted and make a usable key serve next.
    * @param route - provider route id.
-   * @param onlyRef - the reference the failed request actually used, when known;
-   *   it may no longer be the active one because a concurrent request moved on.
+   * @param onlyKey - the pool entry the failed request actually used, when known.
+   *   Identity (not its reference string) is what counts: a concurrent activation
+   *   can rename the entry's reference while the request is still in flight.
    * @returns whether a usable key is now serving.
    */
-  async advance(route, onlyRef, reason) {
+  async advance(route, onlyKey, reason) {
     return this.withLock(`pool:${route}`, async () => {
       const pool = this.poolOf(route)
       if (pool === undefined) return false
       let index
-      if (onlyRef !== undefined) {
+      if (onlyKey !== undefined) {
         // Attribute the failure to the key the request used, not to whichever
-        // key a newer request has since made active.
-        index = pool.keys.findIndex((key) => key.ref === onlyRef)
+        // key a newer request has since made active. Object identity survives a
+        // reference rename done by detachPrimary.
+        index = pool.keys.indexOf(onlyKey)
         if (index < 0) return false
       } else {
         index = this.candidateIndexOf(pool)
@@ -1165,19 +1171,29 @@ class ApiPlusRuntime {
       if (!(await this.detachPrimary(route, pool))) {
         return finish({ checked: 0, reason: 'error' })
       }
-      const previousIndex = this.activeIndexOf(pool)
-      const previous = await this.valueOf(pool.keys[previousIndex] ?? {})
       /**
        * What the provider field held when the pass began. The field is the user's
-       * own slot - the Models page writes it too - so a value that belongs to no
-       * pool key (a key just applied there) must be put back verbatim instead of
-       * being replaced by the pool's active key.
+       * own slot - the Models page writes it too - so a probe may only write
+       * through it while it already holds a value some pool key owns. An empty
+       * field, or a key just applied there, belongs to the user: leave both the
+       * field and the pool alone instead of adopting a pool key over it.
        */
       const fieldBefore = await this.valueOf({ ref: target })
+      /** The pool key whose value the field holds, or -1 when none does. */
+      let restoreIndex = -1
+      if (fieldBefore !== undefined) {
+        for (const [index, key] of pool.keys.entries()) {
+          if (await this.valueOf(key) === fieldBefore) {
+            restoreIndex = index
+            break
+          }
+        }
+      }
+      if (restoreIndex < 0) {
+        return mode === 'manual' ? finish({ checked: 0, reason: 'field-held' }) : -1
+      }
       /** The value every candidate write is undone with. */
-      const restore = fieldBefore ?? previous
-      /** The pool key that value belongs to, or -1 for the user's own value. */
-      const restoreIndex = restore === undefined ? -1 : restore === previous ? previousIndex : -1
+      const restore = fieldBefore
       let checked = 0
       /** The key whose value the field holds when nothing is adopted. */
       let lastWritten = -1
@@ -1201,13 +1217,6 @@ class ApiPlusRuntime {
         // Count the quick attempts on this key so a window that does not reopen
         // soon stops costing a probe every minute.
         if (mode === 'quick') key.sweeps = (key.sweeps ?? 0) + 1
-        try {
-          await credentials.set(target, value)
-          lastWritten = index
-        } catch {
-          note('error')
-          continue
-        }
         /** Whether some model actually served the one-token call. */
         let served = false
         /** A provider answer proving the credential was accepted, if any. */
@@ -1218,7 +1227,20 @@ class ApiPlusRuntime {
         let wall = false
         /** Whether a check threw before any provider answer. */
         let inconclusive = false
+        /** Whether the candidate could not be put into the provider field. */
+        let writeFailed = false
         for (const model of models) {
+          // The adapter resolves the credential when a call starts, so the
+          // candidate must be in the field for EACH model of its walk. The
+          // restore below still puts the serving key back as soon as a call ends,
+          // keeping the field's exposure to one request at a time.
+          try {
+            await credentials.set(target, value)
+            lastWritten = index
+          } catch {
+            writeFailed = true
+            break
+          }
           const controller = new AbortController()
           const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
           let outcome
@@ -1229,13 +1251,11 @@ class ApiPlusRuntime {
             // A probe must never let a live request run on the key it is only
             // testing: put the serving key back as soon as the test call ends,
             // so the candidate is in the reference only for that one request.
-            if (restore !== undefined) {
-              try {
-                await credentials.set(target, restore)
-                lastWritten = restoreIndex
-              } catch {
-                // The reference already held this value; nothing to undo.
-              }
+            try {
+              await credentials.set(target, restore)
+              lastWritten = restoreIndex
+            } catch {
+              // The reference already held this value; nothing to undo.
             }
           }
           // 1. Served: the endpoint answered, so this key works.
@@ -1266,6 +1286,10 @@ class ApiPlusRuntime {
           // credential was accepted and only the request was refused. A served
           // call is better evidence, so keep walking for one.
           accepted = outcome.failure
+        }
+        if (writeFailed) {
+          note('error')
+          continue
         }
         // A rejection outranks everything; otherwise a served call wins, and an
         // "accepted" refusal still proves the credential works.
@@ -1344,9 +1368,6 @@ class ApiPlusRuntime {
         } catch {
           // The field already held this value; nothing to restore.
         }
-      } else if (fieldBefore === undefined) {
-        // The field was empty before the pass: never leave a tested candidate there.
-        try { await credentials.unset(target) } catch {}
       }
       // The field must never keep a retired key while another one can serve: a
       // pass that retired the key it was showing hands the field to the next one.
@@ -1827,23 +1848,23 @@ async function* failoverAttempts(runtime, route, options, next, served) {
       else if (lastTerminal !== undefined) yield lastTerminal
       return
     }
-    const index = runtime.activeIndexOf(pool)
-    const currentRef = index >= 0 ? pool.keys[index].ref : undefined
     // Attribute the attempt to the key whose value is in the provider field
     // right now: a probe can temporarily put another key there, and the active
-    // pointer is then not what the adapter resolved. Fall back to the reference
-    // assigned to this request, then to the active pointer.
+    // pointer is then not what the adapter resolved. Fall back to the key this
+    // request was assigned. Both are pool entries, held by identity so a
+    // concurrent reference rename cannot detach the failure from its key.
     const usedIndex = await runtime.fieldRefIndexOf(route, pool)
-    const inFlightRef = usedIndex >= 0
-      ? pool.keys[usedIndex].ref
-      : attempt === 0 && served !== undefined ? served : undefined
+    let inFlightKey = usedIndex >= 0 ? pool.keys[usedIndex] : undefined
+    if (inFlightKey === undefined && attempt === 0 && served !== undefined) {
+      inFlightKey = pool.keys.includes(served) ? served : undefined
+    }
     /**
      * Whether the attempt can be charged to a key of this pool at all. The field
      * is the user's slot, so it may hold a secret the pool does not own (a key
      * just applied in the Models page, or a stale entry): retiring a pool key for
      * that failure would blame a credential the provider never saw.
      */
-    const attributable = inFlightRef !== undefined
+    const attributable = inFlightKey !== undefined
     // Chunks that carry no model output (usage, block starts, empty block ends)
     // are held back until the first real delta. A rate-limit response can arrive
     // after those, and discarding them is what lets the request move to another
@@ -1906,7 +1927,17 @@ async function* failoverAttempts(runtime, route, options, next, served) {
       // put a key the pool does own back into the field, and spend a retry on it
       // when one is left. The reclaim alone heals the next request.
       const reclaimed = await runtime.activate(route).catch(() => -1)
-      if (reclaimed < 0 || attempt + 1 >= attempts) {
+      if (reclaimed < 0) {
+        const current = runtime.pools.get(route)
+        if (current !== undefined) {
+          current.lastError = 'every key is exhausted'
+          await runtime.save()
+        }
+        for (const held of buffer) yield held
+        yield terminal
+        return
+      }
+      if (attempt + 1 >= attempts) {
         for (const held of buffer) yield held
         yield terminal
         return
@@ -1914,7 +1945,7 @@ async function* failoverAttempts(runtime, route, options, next, served) {
       lastTerminal = terminal
       continue
     }
-    const rotated = await runtime.advance(route, inFlightRef, retire).catch(() => false)
+    const rotated = await runtime.advance(route, inFlightKey, retire).catch(() => false)
     // No key left to switch to, or no attempt left to spend on it: surface the
     // refusal. Ending here without a terminal chunk would hand the consumer an
     // empty turn, which the harness renders as an empty answer with no error.

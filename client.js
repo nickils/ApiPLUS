@@ -27,6 +27,9 @@ window.__ModuleLoader__.load({
     /** The same-origin route the Host half serves. */
     const ENDPOINT = '/api-plus'
 
+    /** Auto-saved drafts the host refused, kept for the next visit to that provider. */
+    const PARKED = new Map()
+
     /** How often an open card re-reads the pool, in milliseconds. */
     const POLL_INTERVAL_MS = 4000
 
@@ -66,6 +69,7 @@ window.__ModuleLoader__.load({
         refusalError: 'Checked {count} with {model} - the check did not finish.',
         probeNoModel: 'Nothing to test with: this provider has no model to call.',
         probeGone: 'Nothing could be tested: those keys are no longer stored.',
+        probeFieldHeld: 'The provider\'s API key field is empty or holds a key that is not in the pool. Refresh now left the field and the pool alone.',
         probeUnavailable: 'The key manager is not available right now.',
       },
       ru: {
@@ -102,6 +106,7 @@ window.__ModuleLoader__.load({
         refusalError: 'Проверено {count} с {model} - проверка не завершилась.',
         probeNoModel: 'Нечего проверять: у этого провайдера нет модели для теста.',
         probeGone: 'Проверить не удалось: этих ключей больше нет в хранилище.',
+        probeFieldHeld: 'Поле ключа API у провайдера пустое или содержит ключ не из пула. «Обновить сейчас» не тронуло ни поле, ни пул.',
         probeUnavailable: 'Менеджер ключей сейчас недоступен.',
       },
     }
@@ -199,8 +204,9 @@ window.__ModuleLoader__.load({
             : probe.refusal === 'wall' ? 'refusalWall' : 'refusalError')
         : probe.reason === 'no-model' ? 'probeNoModel'
           : probe.reason === 'gone' ? 'probeGone'
-            : probe.reason === 'error' ? 'probeUnavailable'
-              : 'nothingToCheck'
+            : probe.reason === 'field-held' ? 'probeFieldHeld'
+              : probe.reason === 'error' ? 'probeUnavailable'
+                : 'nothingToCheck'
       const sentence = t(reason).replace('{count}', count).replace('{model}', model)
       if (typeof probe.at !== 'number') return sentence
       const clock = new Date(probe.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
@@ -627,7 +633,9 @@ window.__ModuleLoader__.load({
       /** Which call produced the visible error: a poll must not erase a refusal. */
       const errorSource = useRef(null)
       /** The live editing state, so a card close can flush a valid draft. */
-      const pending = useRef({ editing: null, draft: '', text: null })
+      const pending = useRef({ route: null, editing: null, draft: '', text: null })
+      /** The draft text the host already refused; closing must not retry it silently. */
+      const refused = useRef(null)
       /** One id per mounted seat: the same route can be dispatched twice. */
       const instance = useRef(`i${Math.random().toString(36).slice(2, 8)}`)
       const errorId = `apiplus-error-${route === '' ? 'x' : route}-${instance.current}`
@@ -669,6 +677,36 @@ window.__ModuleLoader__.load({
         }
       }, [route, t])
 
+      // A route change is not an unmount: drop the old provider's UI state
+      // instead of saving its draft to the route now being left. A draft parked
+      // by a failed auto-save on this provider comes back to the editor.
+      useEffect(() => {
+        committing.current = false
+        busyRef.current = false
+        pollEpoch.current += 1
+        refused.current = null
+        errorSource.current = null
+        setBusy(false)
+        setEditing(null)
+        setDraft('')
+        setRevealed(false)
+        setError(null)
+        setPool(null)
+        // No draft from the old route may survive this reset (even if the seat
+        // unmounts again before React applies the state updates above).
+        pending.current = { route, editing: null, draft: '', text: t }
+        const parked = PARKED.get(route)
+        if (parked !== undefined) {
+          PARKED.delete(route)
+          refused.current = parked.draft
+          pending.current = { route, editing: parked.editing, draft: parked.draft, text: t }
+          setEditing(parked.editing)
+          setDraft(parked.draft)
+          errorSource.current = 'action'
+          setError(parked.error === 'network' ? t('failed') : hostError(parked.error, t))
+        }
+      }, [route])
+
       useEffect(() => {
         if (!open || route.length === 0) return undefined
         void load()
@@ -687,11 +725,15 @@ window.__ModuleLoader__.load({
       }, [open, route, load])
 
       const send = useCallback(async (body) => {
-        pollEpoch.current += 1
+        const epoch = pollEpoch.current + 1
+        pollEpoch.current = epoch
         busyRef.current = true
         setBusy(true)
         setError(null)
         const result = await request('/keys', { method: 'POST', body: JSON.stringify(body) })
+        // A route reset or a newer action superseded this one: drop its result so
+        // the old provider's view never lands in the card now showing another one.
+        if (epoch !== pollEpoch.current) return false
         busyRef.current = false
         setBusy(false)
         if (!result.ok) {
@@ -709,6 +751,8 @@ window.__ModuleLoader__.load({
       /** Leave the editing surface without changing anything. */
       const cancel = useCallback(() => {
         committing.current = false
+        refused.current = null
+        errorSource.current = null
         setEditing(null)
         setDraft('')
         setRevealed(false)
@@ -723,7 +767,11 @@ window.__ModuleLoader__.load({
       const commit = useCallback(async () => {
         if (committing.current) return
         const failure = draftFailure(draft, t)
-        if (failure !== undefined) { setError(failure); return }
+        if (failure !== undefined) {
+          errorSource.current = 'action'
+          setError(failure)
+          return
+        }
         const value = draft.trim()
         if (value.length === 0) { cancel(); return }
         committing.current = true
@@ -733,25 +781,38 @@ window.__ModuleLoader__.load({
           : { action: 'add', route, key: value })
         // A failed commit stays open; a successful one keeps the guard set so the
         // unmount's blur cannot post the same key twice.
-        if (!done) { committing.current = false; return }
+        if (!done) {
+          committing.current = false
+          refused.current = draft
+          return
+        }
+        refused.current = null
         setEditing(null)
         setDraft('')
         setRevealed(false)
       }, [cancel, draft, editing, route, send, t])
 
+      /** Typing again clears a refusal: closing may save the changed draft. */
+      const changeDraft = useCallback((value) => {
+        refused.current = null
+        setDraft(value)
+      }, [])
+
       const keys = Array.isArray(pool?.keys) ? pool.keys : []
       // The card's own "API key?" field shows one key, so no row repeats it. The
       // Host names that key (the serving one, or the last one written there when
-      // none can serve), which also keeps a spent key 1 visible as a marked row.
-      const extras = keys.filter((entry) => entry.inField !== true && entry.state !== 'active')
+      // none can serve). An active key the field is NOT showing - because the field
+      // is empty or holds a key the pool does not own - must still appear as a row.
+      const extras = keys.filter((entry) => entry.inField !== true)
       const atLimit = keys.length >= (pool?.maxKeys ?? 20)
 
       // The draft and the text function are needed by the unmount flush, which runs
       // after the last render.
-      pending.current = { editing, draft, text: t }
+      pending.current = { route, editing, draft, text: t }
 
       useEffect(() => {
         if (typeof editing !== 'string' || editing.length === 0) return
+        if (pool === null) return
         // A key that merely became the serving or field key is still being edited:
         // only an entry that left the pool entirely closes the editor.
         if (keys.some((entry) => entry.ref === editing)) return
@@ -760,7 +821,7 @@ window.__ModuleLoader__.load({
         setDraft('')
         setRevealed(false)
         setError(null)
-      }, [editing, keys])
+      }, [editing, keys, pool])
 
       /**
        * The card can be closed (its own Apply or Cancel) while a key is typed here.
@@ -769,7 +830,12 @@ window.__ModuleLoader__.load({
        */
       useEffect(() => () => {
         const state = pending.current
-        if (state.editing === null || committing.current || busyRef.current) return
+        // A draft typed under one provider is not saved to the previous provider
+        // when the add-provider card switches its selection.
+        if (state.route !== route) return
+        if (state.editing === null || committing.current) return
+        // Closing after the host already refused this exact draft must not retry it.
+        if (refused.current !== null && refused.current === state.draft) return
         const value = state.draft.trim()
         if (value.length === 0 || draftFailure(state.draft, state.text) !== undefined) return
         committing.current = true
@@ -779,6 +845,10 @@ window.__ModuleLoader__.load({
           body: JSON.stringify(replacing
             ? { action: 'replace', route, ref: state.editing, key: value }
             : { action: 'add', route, key: value }),
+        }).then((result) => {
+          // The seat is gone, so a refusal is parked for the next visit instead
+          // of being dropped; the draft comes back with the message.
+          if (!result.ok) PARKED.set(route, { editing: state.editing, draft: state.draft, error: result.error })
         })
       }, [route])
 
@@ -807,6 +877,7 @@ window.__ModuleLoader__.load({
           t,
           onEdit: (ref) => {
             committing.current = false
+            refused.current = null
             setEditing(ref)
             setDraft('')
             setRevealed(false)
@@ -830,7 +901,7 @@ window.__ModuleLoader__.load({
           revealed,
           invalid: error !== null,
           errorId: error === null ? undefined : errorId,
-          onChange: setDraft,
+          onChange: changeDraft,
           onReveal: () => { setRevealed((current) => !current) },
           onCommit: () => { void commit() },
           onCancel: cancel,
@@ -849,6 +920,7 @@ window.__ModuleLoader__.load({
           disabled: busy || atLimit || typeof editing === 'string',
           onClick: () => {
             committing.current = false
+            refused.current = null
             setEditing('')
             setDraft('')
             setRevealed(false)

@@ -68,12 +68,14 @@ dsh plugin --profile web add github:nickils/ApiPLUS
    number of those quick attempts and then falls back to the hourly one, so a per-day cap is not
    probed all day.
 
-   **Refresh now** is always pressable and tests *every* key, not only the set-aside ones, so it
-   doubles as "are these keys still good?" on a healthy pool. A key it finds dead is retired, the
-   first key it finds accepted is made active after the whole pool has been checked, and the outcome
-   is reported under the button together with the first model tried (`PROBE_MODEL_TRIES`). The one
-   silent case is a full recovery, where the recovered key simply becomes the provider's own key and
-   its row disappears.
+   **Refresh now** is always pressable and, while the provider field holds one of the pool's keys,
+   tests *every* key, not only the set-aside ones, so it doubles as "are these keys still good?" on
+   a healthy pool. A key it finds dead is retired, the first key it finds accepted is made active
+   after the whole pool has been checked, and the outcome is reported under the button together with
+   the first model tried (`PROBE_MODEL_TRIES`). The one silent case is a full recovery, where the
+   recovered key simply becomes the provider's own key and its row disappears. If the provider field
+   is empty or holds a key no pool entry owns, the pass leaves both the field and the pool alone and
+   says so instead.
 
 6. Removing a key forgets its reference and deletes the stored secret, with two deliberate exceptions:
    the key that lives in the provider's *API key?* field is never deleted, and removing the last
@@ -165,15 +167,19 @@ test file, so a clone runs anywhere.
   replayed on the active key. Background sweeps only visit exhausted keys.
 - A key typed into an extra-key row is saved when the card closes, whether it was closed with
   **Apply** or **Cancel**: the row is not the card's own field, and nothing else would store it.
-  Press **Escape** in the row to discard the draft deliberately.
-- The provider's field belongs to the user as much as to this plugin: if it holds a secret no pool
-  entry owns (a key just applied in **Settings > Models**), a failure of that secret is never
-  charged to a pool key, and the next request puts a pool key back into the field.
+  Press **Escape** in the row to discard the draft deliberately. If that closing save is refused,
+  the secret and the host's message come back the next time the provider's card is opened.
+  Changing the provider in the add-provider selector is not a close: the draft is dropped instead
+  of being written to either provider.
+- The provider's field belongs to the user as much as to this plugin: if it is empty or holds a
+  secret no pool entry owns (a key just applied in **Settings > Models**), neither **Refresh now**
+  nor a background sweep writes to it. A model call made with that secret is still protected: its
+  failure is never charged to a pool key, and the pool then reclaims the field with one of its keys.
 - A provider whose settings entry is not live has no readable `apiKeyEnv`, so the plugin falls back
   to the conventional `<ROUTE>_API_KEY` name and logs a warning when that happens.
 - The card is keyed to the `llm-pi-ai` adapter, which serves Custom (OpenAI-compatible) providers. A
   provider served by another adapter is not managed by this plugin.
-- Requires DSH `^0.3.0-rc.2`; verified on DSH 0.3.0-rc.2 and 0.3.0-rc.3.
+- Requires DSH `^0.3.0-rc.2`; verified on DSH 0.3.0-rc.2, 0.3.0-rc.3 and 0.3.0-rc.4.
 
 ## Contributing
 

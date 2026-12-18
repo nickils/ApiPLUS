@@ -414,7 +414,7 @@ const twoKeys = {
 {
   const k1 = 'AIza-set-aside'
   const seen = []
-  const env = await boot('probe-accepted', { [FIELD]: 'AIza-stale-field', APIPLUS_GOOGLE_K1: k1 }, oneSetAside(), {
+  const env = await boot('probe-accepted', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k1 }, oneSetAside(), {
     listModels: [{ id: 'gemini-a' }],
     stream: perModel({ 'gemini-a': () => refusedWith(400, THINKING) }, seen),
   })
@@ -438,7 +438,7 @@ const twoKeys = {
 {
   const k1 = 'AIza-set-aside'
   const seen = []
-  const env = await boot('probe-served', { [FIELD]: 'AIza-stale-field', APIPLUS_GOOGLE_K1: k1 }, oneSetAside(), {
+  const env = await boot('probe-served', { [FIELD]: k1, APIPLUS_GOOGLE_K1: k1 }, oneSetAside(), {
     listModels: [{ id: 'gemini-a' }, { id: 'gemini-b' }],
     stream: perModel({ 'gemini-a': () => refusedWith(400, THINKING), 'gemini-b': () => acceptedProbe() }, seen),
   })
@@ -765,7 +765,7 @@ check('the rejected key is still shown in the card',
 // 21. A transport or runtime failure in a probe is not a provider answer, so it
 // must not reactivate a set-aside key.
 {
-  const env = await boot('probe-timeout', { [FIELD]: 'AIza-stale-field', APIPLUS_GOOGLE_K1: 'AIza-set-aside' }, oneSetAside(), {
+  const env = await boot('probe-timeout', { [FIELD]: 'AIza-set-aside', APIPLUS_GOOGLE_K1: 'AIza-set-aside' }, oneSetAside(), {
     listModels: [{ id: 'gemini-a' }],
     stream: () => (async function* () {
       yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'pi-ai stream idle timeout after 120000ms' } } }
@@ -1089,6 +1089,209 @@ check('the rejected key is still shown in the card',
   await env.post({ action: 'refresh', route: 'google' })
   check('a refresh leaves a key the user applied in the card\'s own field alone',
     env.values.get(FIELD) === 'sk-user-applied', env.values.get(FIELD))
+}
+
+// 33. A probe that WOULD recover a set-aside key must still leave a field key
+// that belongs to no pool entry alone: the user's key is not a probe's to swap.
+{
+  const env = await boot('foreign-field-no-adopt', {
+    [FIELD]: 'sk-user-applied',
+    APIPLUS_GOOGLE_K1: 'sk-recovers',
+    APIPLUS_GOOGLE_K2: 'sk-active',
+  }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'exhausted', retiredFor: 'limit', exhaustedAt: 0 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'active', addedAt: 1 },
+    ],
+    hasFieldKey: false,
+    activeRef: 'APIPLUS_GOOGLE_K2',
+    fieldKeyRef: 'APIPLUS_GOOGLE_K2',
+  }, {
+    listModels: [{ id: 'gemini-a' }],
+    // Every probe would be served, so the old code would adopt K1 over the field.
+    stream: () => acceptedProbe(),
+  })
+  const payload = await env.post({ action: 'refresh', route: 'google' })
+  check('a probe leaves a field key no pool entry owns alone',
+    env.values.get(FIELD) === 'sk-user-applied', env.values.get(FIELD))
+  check('the skipped probe records that the field holds the check back',
+    payload.lastProbe?.reason === 'field-held' && payload.lastProbe?.checked === 0,
+    JSON.stringify(payload.lastProbe))
+  check('the skipped probe adopts nothing',
+    payload.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.state === 'exhausted'
+      && payload.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K2')?.state === 'active',
+    JSON.stringify(payload.keys))
+}
+
+// 34. An empty provider field is the user's too: a probe must not repopulate it
+// from the pool behind the user's back.
+{
+  const env = await boot('empty-field-no-adopt', {
+    APIPLUS_GOOGLE_K1: 'sk-recovers',
+    APIPLUS_GOOGLE_K2: 'sk-active',
+  }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'exhausted', retiredFor: 'limit', exhaustedAt: 0 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'active', addedAt: 1 },
+    ],
+    hasFieldKey: false,
+    activeRef: 'APIPLUS_GOOGLE_K2',
+    fieldKeyRef: 'APIPLUS_GOOGLE_K2',
+  }, {
+    listModels: [{ id: 'gemini-a' }],
+    stream: () => acceptedProbe(),
+  })
+  const payload = await env.post({ action: 'refresh', route: 'google' })
+  check('an empty field is not repopulated by a probe',
+    env.values.get(FIELD) === undefined, env.values.get(FIELD))
+  check('an empty field records that the check was held back',
+    payload.lastProbe?.reason === 'field-held' && payload.lastProbe?.checked === 0,
+    JSON.stringify(payload.lastProbe))
+  check('the set-aside key stays set aside behind an empty field',
+    payload.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.state === 'exhausted',
+    JSON.stringify(payload.keys))
+}
+
+// 35. Every candidate model must be presented with the candidate key: the field
+// is restored after each one tiny request, so it has to be re-written before the
+// next model of the same key. A healthy spare was otherwise judged by the old
+// active key on the second model and retired as dead.
+{
+  const healthy = 'sk-healthy-spare'
+  const revoked = 'sk-revoked-active'
+  const seenByModel = []
+  const env = await boot('multi-model-candidate', {
+    [FIELD]: revoked,
+    APIPLUS_GOOGLE_K1: healthy,
+    APIPLUS_GOOGLE_K2: revoked,
+  }, {
+    keys: [
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'ready', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K2', state: 'active', addedAt: 2 },
+    ],
+    hasFieldKey: false,
+    activeRef: 'APIPLUS_GOOGLE_K2',
+    fieldKeyRef: 'APIPLUS_GOOGLE_K2',
+  }, {
+    listModels: [{ id: 'gemini-a' }, { id: 'gemini-b' }],
+    stream: (request, values) => {
+      const value = values.get(FIELD)
+      seenByModel.push([request.model, value])
+      if (value === revoked) return refusedWith(401, KEYDEAD_401)
+      if (request.model === 'gemini-a') return refusedWith(400, THINKING)
+      return acceptedProbe()
+    },
+  })
+  const payload = await env.post({ action: 'refresh', route: 'google' })
+  const pool = env.stored()
+  check('every model of a candidate tests that candidate key',
+    seenByModel.some(([model, value]) => model === 'gemini-b' && value === healthy),
+    JSON.stringify(seenByModel))
+  check('a healthy spare is adopted instead of being retired by the old field key',
+    pool.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.state === 'active'
+      && payload.lastProbe?.reason === 'recovered' && payload.lastProbe?.how === 'served',
+    JSON.stringify({ keys: pool.keys, probe: payload.lastProbe }))
+  check('the revoked key is still retired as dead',
+    pool.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K2')?.state === 'exhausted'
+      && pool.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K2')?.retiredFor === 'key',
+    JSON.stringify(pool.keys))
+}
+
+// 36. The field's own key is renamed to a private reference by a concurrent
+// request's switch. The request that was already using it must still retire the
+// same pool entry and replay on the key the other request made active.
+{
+  const FIELD_DEAD = 'sk-first-dead'
+  const SPARE = 'sk-second-live'
+  let releaseFirst
+  const gate = new Promise((resolve) => { releaseFirst = resolve })
+  let enteredFirst
+  const entered = new Promise((resolve) => { enteredFirst = resolve })
+  const stream = (_request, values) => {
+    if (values.get(FIELD) === FIELD_DEAD) {
+      return (async function* () {
+        enteredFirst()
+        await gate
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'HTTP_401', status: 401, message: KEYDEAD_401 } } }
+      })()
+    }
+    return acceptedProbe()
+  }
+  const env = await boot('detach-rename-race', { [FIELD]: FIELD_DEAD, APIPLUS_GOOGLE_K1: SPARE }, {
+    keys: [
+      { ref: FIELD, state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'ready', addedAt: 2 },
+    ],
+    hasFieldKey: true,
+    activeRef: FIELD,
+  }, { stream })
+  const llm = env.ctx.get('llm')
+  const firstChunks = []
+  const firstRun = (async () => {
+    for await (const chunk of llm.stream({ provider: 'google', model: 'gemini-test' })) firstChunks.push(chunk)
+  })()
+  await entered
+  for await (const chunk of llm.stream({ provider: 'google', model: 'gemini-test' })) void chunk
+  releaseFirst()
+  await firstRun
+  const finish = firstChunks.find((chunk) => chunk.type === 'finish')
+  const pool = env.stored()
+  check('a concurrent reference rename does not detach an in-flight failure from its key',
+    finish?.reason?.kind === 'stop' && firstChunks.some((chunk) => chunk.type === 'text-delta'),
+    JSON.stringify(firstChunks))
+  check('the renamed key is retired by its identity, not its old reference',
+    pool.keys[0]?.state === 'exhausted' && pool.keys[0]?.retiredFor === 'key' && pool.keys[0]?.ref !== FIELD,
+    JSON.stringify(pool.keys))
+  check('the other request\'s active key serves the replay',
+    pool.keys[1]?.state === 'active' && env.values.get(FIELD) === SPARE,
+    JSON.stringify({ keys: pool.keys, field: env.values.get(FIELD) }))
+}
+
+// 37. When a failure belongs to no pool entry and the reclaim finds no usable
+// key, the pool must say so instead of leaving the card on a stale active key.
+{
+  const env = await boot('unattributable-empty', { APIPLUS_GOOGLE_K1: 'sk-lost' }, {
+    keys: [{ ref: 'APIPLUS_GOOGLE_K1', state: 'active', addedAt: 1 }],
+    hasFieldKey: false,
+  }, {
+    stream: () => refusedWith(401, KEYDEAD_401),
+  })
+  env.values.delete('APIPLUS_GOOGLE_K1')
+  for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) void chunk
+  const payload = await env.view()
+  check('a failed reclaim records the exhausted pool',
+    env.stored().lastError === 'every key is exhausted' && payload.error === 'every key is exhausted',
+    JSON.stringify({ error: payload.error, stored: env.stored().lastError }))
+  check('the key whose value was gone is marked missing',
+    payload.keys[0]?.state === 'missing', JSON.stringify(payload.keys))
+}
+
+// 38. A field key whose value is gone is marked missing; once another key takes
+// the field, the stale "field key is key 1" flag must be cleared too.
+{
+  const env = await boot('missing-field-flag', { APIPLUS_GOOGLE_K1: 'sk-healthy' }, {
+    keys: [
+      { ref: FIELD, state: 'active', addedAt: 1 },
+      { ref: 'APIPLUS_GOOGLE_K1', state: 'ready', addedAt: 2 },
+    ],
+    hasFieldKey: true,
+  }, {
+    stream: (_request, values) => (values.get(FIELD) === undefined
+      ? (async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MISSING_CREDENTIAL', message: 'no credential' } } }
+      })()
+      : acceptedProbe()),
+  })
+  const chunks = []
+  for await (const chunk of env.ctx.get('llm').stream({ provider: 'google', model: 'gemini-test' })) chunks.push(chunk)
+  const payload = await env.view()
+  check('the request recovers after its field key turned out to be missing',
+    chunks.find((chunk) => chunk.type === 'finish')?.reason?.kind === 'stop'
+      && payload.keys.find((key) => key.ref === 'APIPLUS_GOOGLE_K1')?.state === 'active',
+    JSON.stringify({ chunks, keys: payload.keys }))
+  check('the lost field key is marked missing and no longer claims to be the field key',
+    payload.keys.find((key) => key.ref === FIELD)?.state === 'missing' && payload.hasFieldKey === false,
+    JSON.stringify({ keys: payload.keys, hasFieldKey: payload.hasFieldKey }))
 }
 
 console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
